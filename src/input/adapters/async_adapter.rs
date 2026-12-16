@@ -6,13 +6,7 @@ use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
 use std::{
     io::{
-        Error as IoError,
-        ErrorKind as IoErrorKind,
-        Read,
-        Result as IoResult,
-        Seek,
-        SeekFrom,
-        Write,
+        Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write,
     },
     sync::{
         atomic::{AtomicBool, Ordering},

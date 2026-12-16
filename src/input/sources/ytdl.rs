@@ -1,10 +1,5 @@
 use crate::input::{
-    metadata::YoutubeDlOutput,
-    AudioStream,
-    AudioStreamError,
-    AuxMetadata,
-    Compose,
-    HttpRequest,
+    metadata::YoutubeDlOutput, AudioStream, AudioStreamError, AuxMetadata, Compose, HttpRequest,
     Input,
 };
 use async_trait::async_trait;

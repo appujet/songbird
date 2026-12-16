@@ -4,10 +4,7 @@ use flume::{Receiver, Sender};
 
 use crate::{
     tracks::{PlayMode, TrackHandle, TrackState},
-    Event,
-    EventContext,
-    EventHandler,
-    TrackEvent,
+    Event, EventContext, EventHandler, TrackEvent,
 };
 use std::time::Duration;
 

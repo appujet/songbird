@@ -1,22 +1,17 @@
 use crate::constants::*;
-use opus2::{Channels, Decoder as Opus2Decoder, ErrorCode};
+use crate::driver::opus::{Channels, Decoder as OpusRsDecoder, ErrorCode};
 use symphonia_core::{
     audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Layout, Signal, SignalSpec},
     codecs::{
-        CodecDescriptor,
-        CodecParameters,
-        Decoder,
-        DecoderOptions,
-        FinalizeResult,
-        CODEC_TYPE_OPUS,
+        CodecDescriptor, CodecParameters, Decoder, DecoderOptions, FinalizeResult, CODEC_TYPE_OPUS,
     },
     errors::{decode_error, Result as SymphResult},
     formats::Packet,
 };
 
-/// Opus decoder for symphonia, based on libopus v1.5 (via [`opus2`]).
+/// Opus decoder for symphonia, backed by pure-Rust [`opus_rs`].
 pub struct OpusDecoder {
-    inner: Opus2Decoder,
+    inner: OpusRsDecoder,
     params: CodecParameters,
     buf: AudioBuffer<f32>,
     rawbuf: Vec<f32>,
@@ -81,7 +76,7 @@ impl OpusDecoder {
 
 impl Decoder for OpusDecoder {
     fn try_new(params: &CodecParameters, _options: &DecoderOptions) -> SymphResult<Self> {
-        let inner = Opus2Decoder::new(SAMPLE_RATE, Channels::Stereo).unwrap();
+        let inner = OpusRsDecoder::new(SAMPLE_RATE, Channels::Stereo).unwrap();
 
         let mut params = params.clone();
         params.with_sample_rate(SAMPLE_RATE_RAW as u32);
@@ -101,7 +96,7 @@ impl Decoder for OpusDecoder {
         &[symphonia_core::support_codec!(
             CODEC_TYPE_OPUS,
             "opus",
-            "libopus (1.5+, opus2)"
+            "opus-rs (pure Rust)"
         )]
     }
 

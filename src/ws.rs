@@ -17,17 +17,11 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, WebSocketConfig as Config},
         Message,
     },
-    MaybeTlsStream,
-    WebSocketStream,
+    MaybeTlsStream, WebSocketStream,
 };
 #[cfg(feature = "tws")]
 use tokio_websockets::{
-    CloseCode,
-    Error as TwsError,
-    Limits,
-    MaybeTlsStream,
-    Message,
-    WebSocketStream,
+    CloseCode, Error as TwsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
 use tracing::{debug, instrument};
 use url::Url;
@@ -87,6 +81,19 @@ impl WsStream {
 
         Ok(res.map_err(Error::from).map(|m| self.0.send(m))?.await?)
     }
+
+    pub(crate) async fn close_normal(&mut self) {
+        #[cfg(feature = "tungstenite")]
+        let _ = self
+            .0
+            .close(Some(CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "closing".into(),
+            }))
+            .await;
+        #[cfg(feature = "tws")]
+        let _ = self.0.close(Some(CloseCode::NORMAL), "closing").await;
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -142,13 +149,14 @@ impl From<BinaryError> for Error {
 pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Event>> {
     #[cfg(feature = "tungstenite")]
     match message {
-        Some(Message::Text(ref payload)) =>
+        Some(Message::Text(ref payload)) => {
             return Ok(serde_json::from_str(payload)
                 .map_err(|e| {
                     debug!("Unexpected JSON: {e}. Payload: {payload}");
                     e
                 })
-                .ok()),
+                .ok())
+        },
         Some(Message::Binary(bytes)) => {
             return Ok(deserialize_binary_event(&bytes)
                 .map_err(|e| {

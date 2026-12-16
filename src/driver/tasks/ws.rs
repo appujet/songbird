@@ -4,10 +4,7 @@ use crate::{
     events::CoreContext,
     model::{
         payload::{Heartbeat, Speaking},
-        CloseCode as VoiceCloseCode,
-        Event as GatewayEvent,
-        FromPrimitive,
-        SpeakingState,
+        CloseCode as VoiceCloseCode, Event as GatewayEvent, FromPrimitive, SpeakingState,
     },
     ws::{Error as WsError, WsStream},
     ConnectionInfo,
@@ -17,20 +14,16 @@ use rand::{distr::Uniform, Rng};
 use serenity_voice_model::{
     id::UserId,
     payload::{
-        DaveMlsCommitWelcome,
-        DaveMlsInvalidCommitWelcome,
-        DaveMlsKeyPackage,
-        DaveMlsProposalsOperationType,
-        DaveTransitionReady,
+        DaveMlsCommitWelcome, DaveMlsInvalidCommitWelcome, DaveMlsKeyPackage,
+        DaveMlsProposalsOperationType, DaveTransitionReady,
     },
 };
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU16,
     sync::{
-        atomic::{AtomicU16, Ordering},
-        Arc,
-        RwLock,
+        atomic::{AtomicI64, AtomicU16, Ordering},
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -52,6 +45,8 @@ pub(crate) struct AuxNetwork {
 
     speaking: SpeakingState,
     last_heartbeat_nonce: Option<u64>,
+    last_heartbeat_sent: Option<Instant>,
+    ping: Arc<AtomicI64>,
 
     attempt_idx: usize,
     info: ConnectionInfo,
@@ -73,6 +68,7 @@ impl AuxNetwork {
         heartbeat_interval: f64,
         attempt_idx: usize,
         info: ConnectionInfo,
+        ping: Arc<AtomicI64>,
         dave_session: Arc<RwLock<Option<davey::DaveSession>>>,
         dave_protocol_version: Arc<AtomicU16>,
         #[cfg(feature = "receive")] ssrc_signalling: Arc<SsrcTracker>,
@@ -91,6 +87,8 @@ impl AuxNetwork {
 
             speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
+            last_heartbeat_sent: None,
+            ping,
 
             attempt_idx,
             info,
@@ -182,6 +180,12 @@ impl AuxNetwork {
                                 _ => false,
                             }
                         },
+                        Ok(WsMessage::Close(ack)) => {
+                            self.dont_send = true;
+                            self.ws_client.close_normal().await;
+                            let _ = ack.send(());
+                            break;
+                        },
                         Err(flume::RecvError::Disconnected) => {
                             break;
                         },
@@ -238,6 +242,7 @@ impl AuxNetwork {
             Uniform::new(0, JS_MAX_INT).expect("uniform range is finite and nonempty");
         let nonce = rand::rng().sample(nonce_range);
         self.last_heartbeat_nonce = Some(nonce);
+        self.last_heartbeat_sent = Some(Instant::now());
 
         trace!("Sent heartbeat {:?}", self.speaking);
 
@@ -288,6 +293,11 @@ impl AuxNetwork {
             GatewayEvent::HeartbeatAck(ev) => {
                 if let Some(nonce) = self.last_heartbeat_nonce.take() {
                     if ev.nonce == nonce {
+                        if let Some(sent_at) = self.last_heartbeat_sent.take() {
+                            let millis =
+                                i64::try_from(sent_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+                            self.ping.store(millis, Ordering::Release);
+                        }
                         trace!("Heartbeat ACK received.");
                     } else {
                         warn!(
@@ -531,22 +541,24 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
     match err {
         #[cfg(feature = "tungstenite")]
         WsError::WsClosed(Some(frame)) => match frame.code {
-            CloseCode::Library(l) =>
+            CloseCode::Library(l) => {
                 if let Some(code) = VoiceCloseCode::from_u16(l) {
                     code.should_resume()
                 } else {
                     true
-                },
+                }
+            },
             _ => true,
         },
         #[cfg(feature = "tws")]
         WsError::WsClosed(Some(code)) => match (*code).into() {
-            code @ 4000..=4999_u16 =>
+            code @ 4000..=4999_u16 => {
                 if let Some(code) = VoiceCloseCode::from_u16(code) {
                     code.should_resume()
                 } else {
                     true
-                },
+                }
+            },
             _ => true,
         },
         e => {

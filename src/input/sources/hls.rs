@@ -7,12 +7,7 @@ use symphonia_core::io::MediaSource;
 use tokio_util::io::StreamReader;
 
 use crate::input::{
-    AsyncAdapterStream,
-    AsyncReadOnlySource,
-    AudioStream,
-    AudioStreamError,
-    Compose,
-    Input,
+    AsyncAdapterStream, AsyncReadOnlySource, AudioStream, AudioStreamError, Compose, Input,
 };
 
 /// Lazy HLS stream

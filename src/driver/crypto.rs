@@ -91,8 +91,9 @@ impl CryptoMode {
             EncryptionAlgorithm::Aes256Gcm => Aes256Gcm::new_from_slice(key)
                 .map(Box::new)
                 .map(Cipher::Aes256Gcm),
-            EncryptionAlgorithm::XChaCha20Poly1305 =>
-                XChaCha20Poly1305::new_from_slice(key).map(Cipher::XChaCha20Poly1305),
+            EncryptionAlgorithm::XChaCha20Poly1305 => {
+                XChaCha20Poly1305::new_from_slice(key).map(Cipher::XChaCha20Poly1305)
+            },
         }
     }
 
@@ -255,8 +256,9 @@ impl From<CryptoMode> for CryptoState {
     fn from(val: CryptoMode) -> Self {
         match val {
             CryptoMode::Aes256Gcm => CryptoState::Aes256Gcm(Wrapping(rand::random::<u32>())),
-            CryptoMode::XChaCha20Poly1305 =>
-                CryptoState::XChaCha20Poly1305(Wrapping(rand::random::<u32>())),
+            CryptoMode::XChaCha20Poly1305 => {
+                CryptoState::XChaCha20Poly1305(Wrapping(rand::random::<u32>()))
+            },
         }
     }
 }
