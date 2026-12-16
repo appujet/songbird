@@ -537,12 +537,9 @@ impl Mixer {
     }
 
     pub fn crypto_mode(&self) -> CryptoMode {
-        let mode = self.conn_active.as_ref().map(|v| v.crypto_state.kind());
-        if cfg!(not(test)) {
-            mode.expect("Shouldn't be mixing packets without access to a cipher + UDP dest.")
-        } else {
-            mode.unwrap_or_else(|| self.config.crypto_mode)
-        }
+        self.conn_active
+            .as_ref()
+            .map_or(self.config.crypto_mode, |v| v.crypto_state.kind())
     }
 
     #[inline]
@@ -645,10 +642,9 @@ impl Mixer {
     fn prep_packet(&mut self, mix_len: MixType, packet: &mut [u8]) -> Result<usize> {
         let send_buffer = self.sample_buffer.samples();
 
-        let conn = self
-            .conn_active
-            .as_mut()
-            .expect("Shouldn't be mixing packets without access to a cipher + UDP dest.");
+        let Some(conn) = self.conn_active.as_mut() else {
+            return Ok(0);
+        };
 
         let mut rtp = MutableRtpPacket::new(packet).expect(
             "FATAL: Too few bytes in self.packet for RTP header.\
@@ -726,10 +722,9 @@ impl Mixer {
 
     #[inline]
     fn send_packet_(&self, packet: &[u8]) -> Result<()> {
-        let conn = self
-            .conn_active
-            .as_ref()
-            .expect("Shouldn't be mixing packets without access to a cipher + UDP dest.");
+        let Some(conn) = self.conn_active.as_ref() else {
+            return Ok(());
+        };
 
         #[cfg(test)]
         if let Some(OutputMode::Rtp(tx)) = &self.config.override_connection {
