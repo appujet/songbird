@@ -31,7 +31,7 @@ pub use crypto::CryptoMode;
 pub(crate) use crypto::CryptoState;
 #[cfg(feature = "receive")]
 pub use decode_mode::*;
-pub use filter::AudioFilter;
+pub use filter::{AudioFilter, CrossfadeSpec, FadeCurve};
 pub use mix_mode::MixMode;
 pub use scheduler::{
     get_default_scheduler, Config as SchedulerConfig, Error as SchedulerError, LiveStatBlock,
@@ -217,6 +217,20 @@ impl Driver {
         self.send(CoreMessage::SetTrack(Some(Box::new(ctx))));
 
         handle
+    }
+
+    /// Starts a mixer-driven crossfade from `spec.out_uuid` into `incoming`.
+    #[instrument(skip(self, incoming))]
+    pub fn crossfade(&mut self, incoming: Track, spec: CrossfadeSpec) -> TrackHandle {
+        let (handle, ctx) = incoming.into_context();
+        self.send(CoreMessage::Crossfade(Box::new(ctx), spec));
+        handle
+    }
+
+    /// Updates the full-scale master volume for any active mixer crossfade.
+    #[instrument(skip(self))]
+    pub fn set_crossfade_volume(&mut self, master_volume: f32) {
+        self.send(CoreMessage::SetCrossfadeVolume(master_volume));
     }
 
     /// Sets the bitrate for encoding Opus packets sent along

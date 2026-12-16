@@ -161,6 +161,12 @@ async fn runner(
             CoreMessage::AddTrack(s) => {
                 drop(interconnect.mixer.send(MixerMessage::AddTrack(s)));
             },
+            CoreMessage::Crossfade(s, spec) => {
+                drop(interconnect.mixer.send(MixerMessage::Crossfade(s, spec)));
+            },
+            CoreMessage::SetCrossfadeVolume(v) => {
+                drop(interconnect.mixer.send(MixerMessage::SetCrossfadeVolume(v)));
+            },
             CoreMessage::SetBitrate(b) => {
                 drop(interconnect.mixer.send(MixerMessage::SetBitrate(b)));
             },
