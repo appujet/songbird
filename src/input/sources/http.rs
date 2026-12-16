@@ -25,10 +25,11 @@ use tokio_util::io::StreamReader;
 pub struct HttpClient(Client);
 
 impl HttpClient {
-    /// Builds a shared HTTP client with the given request timeout.
+    /// Builds a shared HTTP client using `timeout` for connect and a bounded read idle timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self, AudioStreamError> {
         Client::builder()
-            .timeout(timeout)
+            .connect_timeout(timeout)
+            .read_timeout(timeout.max(Duration::from_secs(15)))
             .build()
             .map(Self)
             .map_err(|e| AudioStreamError::Fail(Box::new(e)))
