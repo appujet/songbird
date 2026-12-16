@@ -35,6 +35,8 @@ use tokio::{
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, info, instrument, trace, warn};
 
+const MAX_MISSED_HEARTBEATS: u8 = 2;
+
 pub(crate) struct AuxNetwork {
     rx: Receiver<WsMessage>,
     ws_client: WsStream,
@@ -46,6 +48,7 @@ pub(crate) struct AuxNetwork {
     speaking: SpeakingState,
     last_heartbeat_nonce: Option<u64>,
     last_heartbeat_sent: Option<Instant>,
+    missed_heartbeats: u8,
     ping: Arc<AtomicI64>,
 
     attempt_idx: usize,
@@ -88,6 +91,7 @@ impl AuxNetwork {
             speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
             last_heartbeat_sent: None,
+            missed_heartbeats: 0,
             ping,
 
             attempt_idx,
@@ -136,6 +140,9 @@ impl AuxNetwork {
                     match inner_msg {
                         Ok(WsMessage::Ws(data)) => {
                             self.ws_client = *data;
+                            self.last_heartbeat_nonce = None;
+                            self.last_heartbeat_sent = None;
+                            self.missed_heartbeats = 0;
                             next_heartbeat = self.next_heartbeat();
                             self.dont_send = false;
                         },
@@ -235,6 +242,17 @@ impl AuxNetwork {
     }
 
     async fn send_heartbeat(&mut self) -> Result<(), WsError> {
+        if !self.dont_send && self.last_heartbeat_nonce.is_some() {
+            self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
+            warn!(
+                "Voice gateway heartbeat ACK missed ({}/{}).",
+                self.missed_heartbeats, MAX_MISSED_HEARTBEATS
+            );
+            if self.missed_heartbeats >= MAX_MISSED_HEARTBEATS {
+                return Err(WsError::TimedOut);
+            }
+        }
+
         // Discord have suddenly, mysteriously, started rejecting
         // ints-as-strings. Keep JS happy here, I suppose...
         const JS_MAX_INT: u64 = (1u64 << 53) - 1;
@@ -293,6 +311,7 @@ impl AuxNetwork {
             GatewayEvent::HeartbeatAck(ev) => {
                 if let Some(nonce) = self.last_heartbeat_nonce.take() {
                     if ev.nonce == nonce {
+                        self.missed_heartbeats = 0;
                         if let Some(sent_at) = self.last_heartbeat_sent.take() {
                             let millis =
                                 i64::try_from(sent_at.elapsed().as_millis()).unwrap_or(i64::MAX);
