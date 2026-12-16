@@ -23,7 +23,10 @@ use crate::{
     },
     events::EventStore,
     input::{Input, Parsed},
-    tracks::{Action, LoopState, PlayError, PlayMode, TrackCommand, TrackHandle, TrackState, View},
+    tracks::{
+        Action, LoopState, PlayError, PlayMode, ReadyState, TrackCommand, TrackHandle, TrackState,
+        View,
+    },
     Config,
 };
 use discortp::{
@@ -576,6 +579,8 @@ impl Mixer {
 
     #[inline]
     pub fn mix_and_build_packet(&mut self, packet: &mut [u8]) -> Result<usize> {
+        self.step_crossfade();
+
         // Walk over all the audio files, combining into one audio frame according
         // to volume, play state, etc.
         let mut mix_len = if self.has_active_filters() {
@@ -843,7 +848,10 @@ impl Mixer {
             )));
             return;
         }
-        if !self.tracks[oi].playing.is_playing() || !self.tracks[ii].playing.is_playing() {
+        if !self.tracks[oi].playing.is_playing()
+            || !self.tracks[ii].playing.is_playing()
+            || self.tracks[ii].input.ready_state() != ReadyState::Playable
+        {
             self.crossfade = Some(cf);
             return;
         }
@@ -866,8 +874,6 @@ impl Mixer {
 
     #[inline]
     fn mix_tracks(&mut self, packet: &mut [u8]) -> MixType {
-        self.step_crossfade();
-
         // Get a slice of bytes to write in data for Opus packet passthrough.
         let mut rtp = MutableRtpPacket::new(packet).expect(
             "FATAL: Too few bytes in self.packet for RTP header.\
@@ -1284,10 +1290,13 @@ mod filter_tests {
             },
         );
         // Step ticks while the incoming track becomes playable and finishes the 60ms overlap.
-        for _ in 0..10 {
+        for _ in 0..30 {
             t_handle.tick(1);
             let _ = t_handle.recv_async().await;
             tokio::time::sleep(Duration::from_millis(5)).await;
+            if ended.load(Ordering::Acquire) == 1 {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
 
