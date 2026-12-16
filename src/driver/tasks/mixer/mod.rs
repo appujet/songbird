@@ -921,6 +921,9 @@ impl Mixer {
             if self.filter_ring.len() >= frame_samples {
                 break;
             }
+            if self.drain_pending_filters(channels) {
+                continue;
+            }
 
             self.symph_mix.clear();
             self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
@@ -1054,6 +1057,42 @@ mod filter_tests {
         }
     }
 
+    struct SlowdownFilter {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pending: std::collections::VecDeque<f32>,
+    }
+
+    impl AudioFilter for SlowdownFilter {
+        fn process(&mut self, input: &[f32], output: &mut Vec<f32>, channels: usize) -> usize {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            output.clear();
+            // Duplicate every input sample (0.5x playback speed).
+            self.pending.extend(input.iter().copied());
+            self.pending.extend(input.iter().copied());
+            self.drain_pending(output, MONO_FRAME_SIZE, channels)
+        }
+
+        fn has_pending(&self) -> bool {
+            !self.pending.is_empty()
+        }
+
+        fn drain_pending(
+            &mut self,
+            output: &mut Vec<f32>,
+            max_frames: usize,
+            channels: usize,
+        ) -> usize {
+            output.clear();
+            let frames = (self.pending.len() / channels).min(max_frames);
+            output.extend(self.pending.drain(..frames * channels));
+            frames
+        }
+
+        fn reset(&mut self) {
+            self.pending.clear();
+        }
+    }
+
     #[tokio::test]
     #[ntest::timeout(10_000)]
     async fn active_filter_bypasses_passthrough_and_idle_filter_preserves_it() {
@@ -1088,6 +1127,33 @@ mod filter_tests {
         assert!(
             pkt.raw().unwrap().is_mixed_with_nonzero_signal(),
             "active filter must produce filtered Mixed PCM"
+        );
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn slowdown_filter_drains_pending_before_pulling_more_pcm() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+        driver.set_filters(vec![Box::new(SlowdownFilter {
+            calls: std::sync::Arc::clone(&calls),
+            pending: std::collections::VecDeque::new(),
+        })]);
+
+        let track = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Tick 4 times (with 1-packet lookahead, up to 5 packets built at 2 output frames
+        // per input frame -> at most 3 calls instead of 5).
+        for _ in 0..4 {
+            t_handle.tick(1);
+            let _ = t_handle.recv_async().await;
+        }
+        assert!(
+            calls.load(std::sync::atomic::Ordering::Acquire) <= 3,
+            "pending buffered frames must be drained before pulling another track frame"
         );
     }
 }
