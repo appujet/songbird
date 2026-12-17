@@ -137,11 +137,9 @@ driver = [
     "tokio?/time",
 ]
 rustls = [
-    "reqwest?/rustls-tls",
+    "reqwest?/rustls-tls-webpki-roots-no-provider",
     "serenity?/rustls_backend",
-    "stream_lib?/rustls-tls",
     "tokio-tungstenite?/rustls-tls-webpki-roots",
-    "tokio-websockets?/ring",
     "tokio-websockets?/rustls-native-roots",
     "twilight-gateway?/rustls-native-roots",
 ]
