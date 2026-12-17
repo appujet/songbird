@@ -79,7 +79,10 @@ impl WsStream {
         }
     }
 
-    pub(crate) async fn send_json(&mut self, value: &Event) -> Result<()> {
+    pub(crate) async fn send_json<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<()> {
         let message = crate::json::to_string(value).map(Message::text)?;
         self.send_message(message).await
     }

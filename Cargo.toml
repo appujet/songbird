@@ -25,7 +25,7 @@ bytes = { optional = true, version = "1" }
 chacha20poly1305 = { optional = true, version = "0.10.1" }
 crypto-common = { optional = true, features = ["std"], version = "0.1" }
 dashmap = { optional = true, version = "6.1.0" }
-davey = { optional = true, version = "0.1.2" }
+davey = { optional = true, version = "0.2" }
 derivative = "2"
 discortp = { default-features = false, features = [
     "discord",
@@ -42,7 +42,7 @@ rand = { optional = true, version = "0.9" }
 reqwest = { default-features = false, features = [
     "stream",
 ], optional = true, version = "0.12.2" }
-ringbuf = { optional = true, version = "0.4" }
+ringbuf = { optional = true, version = "0.5" }
 rubato = { optional = true, version = "0.16" }
 rusty_pool = { optional = true, version = "0.7" }
 serde = { version = "1", features = ["derive"] }
