@@ -611,29 +611,30 @@ impl AuxNetwork {
         &mut self,
         transition_id: u16,
     ) -> Result<bool, davey::errors::TransitionError> {
-        let Some(new_version) = self.dave_pending_transitions.get(&transition_id).copied() else {
+        let Some(new_version) = self.dave_pending_transitions.remove(&transition_id) else {
             warn!("Received DaveExecuteTransition for unknown transition ID {transition_id}");
             return Ok(false);
         };
         let old_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-        let mut success = false;
-        if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-            if transition_id != 0 {
-                success = dave_session.execute_transition(transition_id)?;
+        let success = if transition_id == 0 {
+            // `prepare_transition(0, ...)` already applies transition ID 0 immediately in `davey`.
+            true
+        } else if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
+            dave_session.execute_transition(transition_id)?
+        } else {
+            false
+        };
 
-                if old_version == 0 && new_version != 0 {
+        if success {
+            if old_version == 0 && new_version != 0 {
+                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
                     dave_session.set_passthrough_mode(false, Some(10));
                 }
             }
-        }
-
-        if success {
             self.dave_protocol_version
                 .store(new_version, Ordering::Relaxed);
         }
-
-        self.dave_pending_transitions.remove(&transition_id);
 
         Ok(success)
     }
