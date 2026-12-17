@@ -4,11 +4,7 @@ use crate::FloatDuration;
 #[cfg(feature = "driver")]
 use crate::{
     driver::{
-        get_default_scheduler,
-        retry::Retry,
-        tasks::disposal::DisposalThread,
-        CryptoMode,
-        MixMode,
+        get_default_scheduler, retry::Retry, tasks::disposal::DisposalThread, CryptoMode, MixMode,
         Scheduler,
     },
     input::codecs::*,
@@ -159,7 +155,7 @@ pub struct Config {
 
     #[cfg(feature = "driver")]
     #[derivative(Debug = "ignore")]
-    /// Registry of the inner codecs supported by the driver, adding opus2-based
+    /// Registry of the inner codecs supported by the driver, adding pure-Rust
     /// Opus codec support to all of Symphonia's default codecs.
     ///
     /// Defaults to [`get_codec_registry`].
@@ -361,6 +357,7 @@ impl Config {
     }
 
     /// Ensures a global disposer has been set, initializing one if not.
+    #[cfg(feature = "gateway")]
     #[must_use]
     pub(crate) fn initialise_disposer(self) -> Self {
         if self.disposer.is_some() {
@@ -378,7 +375,7 @@ impl Config {
     }
 }
 
-#[cfg(not(feature = "driver"))]
+#[cfg(all(not(feature = "driver"), feature = "gateway"))]
 impl Config {
     pub(crate) fn initialise_disposer(self) -> Self {
         self

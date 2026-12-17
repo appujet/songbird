@@ -15,7 +15,9 @@ pub(crate) mod connection;
 mod crypto;
 #[cfg(feature = "receive")]
 mod decode_mode;
+pub mod filter;
 mod mix_mode;
+pub mod opus;
 pub mod retry;
 mod scheduler;
 pub(crate) mod tasks;
@@ -29,14 +31,11 @@ pub use crypto::CryptoMode;
 pub(crate) use crypto::CryptoState;
 #[cfg(feature = "receive")]
 pub use decode_mode::*;
+pub use filter::{AudioFilter, CrossfadeSpec, FadeCurve};
 pub use mix_mode::MixMode;
 pub use scheduler::{
-    get_default_scheduler,
-    Config as SchedulerConfig,
-    Error as SchedulerError,
-    LiveStatBlock,
-    Mode as SchedulerMode,
-    Scheduler,
+    get_default_scheduler, Config as SchedulerConfig, Error as SchedulerError, LiveStatBlock,
+    Mode as SchedulerMode, Scheduler,
 };
 #[cfg(test)]
 pub use test_config::*;
@@ -49,10 +48,7 @@ use crate::{
     events::EventData,
     input::Input,
     tracks::{Track, TrackHandle},
-    Config,
-    ConnectionInfo,
-    Event,
-    EventHandler,
+    Config, ConnectionInfo, Event, EventHandler,
 };
 use core::{
     future::Future,
@@ -61,7 +57,11 @@ use core::{
 };
 use flume::{r#async::RecvFut, SendError, Sender};
 /// Opus encoder bitrate settings.
-pub use opus2::{self as opus, Bitrate};
+pub use opus::Bitrate;
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc,
+};
 #[cfg(feature = "builtin-queue")]
 use std::time::Duration;
 #[allow(unused_imports)]
@@ -79,6 +79,7 @@ pub struct Driver {
     config: Config,
     self_mute: bool,
     sender: Sender<CoreMessage>,
+    ping: Arc<AtomicI64>,
     // Making this an Option is an abhorrent hack to coerce the borrow checker
     // into letting us have an &TrackQueue at the same time as an &mut Driver.
     // This is probably preferable to cloning the driver: Arc<...> should be nonzero
@@ -95,29 +96,39 @@ impl Driver {
     #[inline]
     #[must_use]
     pub fn new(config: Config) -> Self {
-        let sender = Self::start_inner(config.clone());
+        let ping = Arc::new(AtomicI64::new(-1));
+        let sender = Self::start_inner(config.clone(), ping.clone());
 
         Driver {
             config,
             self_mute: false,
             sender,
+            ping,
             #[cfg(feature = "builtin-queue")]
             queue: Some(TrackQueue::default()),
         }
     }
 
-    fn start_inner(config: Config) -> Sender<CoreMessage> {
+    fn start_inner(config: Config, ping: Arc<AtomicI64>) -> Sender<CoreMessage> {
         let (tx, rx) = flume::unbounded();
 
-        tasks::start(config, rx, tx.clone());
+        tasks::start(config, rx, tx.clone(), ping);
 
         tx
     }
 
     fn restart_inner(&mut self) {
-        self.sender = Self::start_inner(self.config.clone());
+        self.ping.store(-1, Ordering::Release);
+        self.sender = Self::start_inner(self.config.clone(), self.ping.clone());
 
         self.mute(self.self_mute);
+    }
+
+    /// Returns the most recently measured voice gateway heartbeat ping in milliseconds,
+    /// or `-1` when disconnected.
+    #[must_use]
+    pub fn ping_millis(&self) -> i64 {
+        self.ping.load(Ordering::Acquire)
     }
 
     /// Connects to a voice channel using the specified server.
@@ -208,6 +219,20 @@ impl Driver {
         handle
     }
 
+    /// Starts a mixer-driven crossfade from `spec.out_uuid` into `incoming`.
+    #[instrument(skip(self, incoming))]
+    pub fn crossfade(&mut self, incoming: Track, spec: CrossfadeSpec) -> TrackHandle {
+        let (handle, ctx) = incoming.into_context();
+        self.send(CoreMessage::Crossfade(Box::new(ctx), spec));
+        handle
+    }
+
+    /// Updates the full-scale master volume for any active mixer crossfade.
+    #[instrument(skip(self))]
+    pub fn set_crossfade_volume(&mut self, master_volume: f32) {
+        self.send(CoreMessage::SetCrossfadeVolume(master_volume));
+    }
+
     /// Sets the bitrate for encoding Opus packets sent along
     /// the channel being managed.
     ///
@@ -218,6 +243,21 @@ impl Driver {
     #[instrument(skip(self))]
     pub fn set_bitrate(&mut self, bitrate: Bitrate) {
         self.send(CoreMessage::SetBitrate(bitrate));
+    }
+
+    /// Installs an ordered chain of pure-Rust PCM [`AudioFilter`]s on the mixer.
+    ///
+    /// Passing an empty vector clears all active filters and restores raw Opus
+    /// passthrough when eligible.
+    #[instrument(skip(self, filters))]
+    pub fn set_filters(&mut self, filters: Vec<Box<dyn AudioFilter>>) {
+        self.send(CoreMessage::SetFilters(filters));
+    }
+
+    /// Clears all active [`AudioFilter`]s from the mixer.
+    #[instrument(skip(self))]
+    pub fn clear_filters(&mut self) {
+        self.send(CoreMessage::SetFilters(Vec::new()));
     }
 
     /// Stops playing audio from all sources, if any are set.

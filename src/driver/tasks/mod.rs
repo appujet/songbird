@@ -16,19 +16,26 @@ use crate::{
         internal_data::{InternalConnect, InternalDisconnect},
         CoreContext,
     },
-    Config,
-    ConnectionInfo,
-    FloatDuration,
+    Config, ConnectionInfo, FloatDuration,
 };
 use flume::{Receiver, Sender};
 use message::*;
+use std::sync::{
+    atomic::{AtomicI64, Ordering},
+    Arc,
+};
 use tokio::{spawn, time::sleep as tsleep};
 use tracing::{debug, instrument, trace};
 
-pub(crate) fn start(config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMessage>) {
+pub(crate) fn start(
+    config: Config,
+    rx: Receiver<CoreMessage>,
+    tx: Sender<CoreMessage>,
+    ping: Arc<AtomicI64>,
+) {
     spawn(async move {
         trace!("Driver started.");
-        runner(config, rx, tx).await;
+        runner(config, rx, tx, ping).await;
         trace!("Driver finished.");
     });
 }
@@ -53,8 +60,13 @@ fn start_internals(core: Sender<CoreMessage>, config: &Config) -> Interconnect {
     ic
 }
 
-#[instrument(skip(rx, tx))]
-async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMessage>) {
+#[instrument(skip(rx, tx, ping))]
+async fn runner(
+    mut config: Config,
+    rx: Receiver<CoreMessage>,
+    tx: Sender<CoreMessage>,
+    ping: Arc<AtomicI64>,
+) {
     let mut next_config: Option<Config> = None;
     let mut connection: Option<Connection> = None;
     let mut interconnect = start_internals(tx, &config);
@@ -81,7 +93,7 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
                     // This allows the gateway component to keep sending join requests independent
                     // of driver failures.
                     connection = ConnectionRetryData::connect(tx, info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config)
+                        .attempt(&mut retrying, &interconnect, &config, &ping)
                         .await;
                 } else {
                     // No reconnection was attempted as there's a valid, identical connection;
@@ -94,17 +106,19 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
                 if retry_idx == attempt_idx {
                     if let Some(progress) = retrying.take() {
                         connection = progress
-                            .attempt(&mut retrying, &interconnect, &config)
+                            .attempt(&mut retrying, &interconnect, &config, &ping)
                             .await;
                     }
                 }
             },
             CoreMessage::Disconnect => {
                 let last_conn = connection.take();
+                ping.store(-1, Ordering::Release);
                 drop(interconnect.mixer.send(MixerMessage::DropConn));
                 drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
 
                 if let Some(conn) = last_conn {
+                    close_ws(&conn).await;
                     drop(interconnect.events.send(EventMessage::FireCoreEvent(
                         CoreContext::DriverDisconnect(InternalDisconnect {
                             kind: DisconnectKind::Runtime,
@@ -120,6 +134,7 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
                 // if it *is* a match, the conn needs to die!
                 // (as the WS channel has truly given up the ghost).
                 let conn = if ws_idx == attempt_idx {
+                    ping.store(-1, Ordering::Release);
                     drop(interconnect.mixer.send(MixerMessage::DropConn));
                     drop(interconnect.mixer.send(MixerMessage::RebuildEncoder));
                     connection.take()
@@ -146,8 +161,17 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
             CoreMessage::AddTrack(s) => {
                 drop(interconnect.mixer.send(MixerMessage::AddTrack(s)));
             },
+            CoreMessage::Crossfade(s, spec) => {
+                drop(interconnect.mixer.send(MixerMessage::Crossfade(s, spec)));
+            },
+            CoreMessage::SetCrossfadeVolume(v) => {
+                drop(interconnect.mixer.send(MixerMessage::SetCrossfadeVolume(v)));
+            },
             CoreMessage::SetBitrate(b) => {
                 drop(interconnect.mixer.send(MixerMessage::SetBitrate(b)));
+            },
+            CoreMessage::SetFilters(filters) => {
+                drop(interconnect.mixer.send(MixerMessage::SetFilters(filters)));
             },
             CoreMessage::SetConfig(mut new_config) => {
                 next_config = Some(new_config.clone());
@@ -192,7 +216,7 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
 
                     if full_connect {
                         connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                            .attempt(&mut retrying, &interconnect, &config)
+                            .attempt(&mut retrying, &interconnect, &config, &ping)
                             .await;
                     } else if let Some(ref connection) = &connection {
                         drop(interconnect.events.send(EventMessage::FireCoreEvent(
@@ -204,23 +228,38 @@ async fn runner(mut config: Config, rx: Receiver<CoreMessage>, tx: Sender<CoreMe
                     }
                 }
             },
-            CoreMessage::FullReconnect =>
+            CoreMessage::FullReconnect => {
                 if let Some(conn) = connection.take() {
                     let info = conn.info.clone();
 
                     connection = ConnectionRetryData::reconnect(info, &mut attempt_idx)
-                        .attempt(&mut retrying, &interconnect, &config)
+                        .attempt(&mut retrying, &interconnect, &config, &ping)
                         .await;
-                },
+                }
+            },
             CoreMessage::RebuildInterconnect => {
                 interconnect.restart_volatile_internals();
             },
-            CoreMessage::Poison => break,
+            CoreMessage::Poison => {
+                ping.store(-1, Ordering::Release);
+                if let Some(conn) = connection.take() {
+                    close_ws(&conn).await;
+                }
+                break;
+            },
         }
     }
 
     trace!("Main thread exited");
     interconnect.poison_all();
+}
+
+async fn close_ws(conn: &Connection) {
+    let (ack_tx, ack_rx) = flume::bounded(1);
+    if conn.ws.send(WsMessage::Close(ack_tx)).is_ok() {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(250), ack_rx.recv_async()).await;
+    }
 }
 
 struct ConnectionRetryData {
@@ -261,8 +300,17 @@ impl ConnectionRetryData {
         attempt_slot: &mut Option<Self>,
         interconnect: &Interconnect,
         config: &Config,
+        ping: &Arc<AtomicI64>,
     ) -> Option<Connection> {
-        match Connection::new(self.info.clone(), interconnect, config, self.idx).await {
+        match Connection::new(
+            self.info.clone(),
+            interconnect,
+            config,
+            self.idx,
+            ping.clone(),
+        )
+        .await
+        {
             Ok(connection) => {
                 match self.flavour {
                     ConnectionFlavour::Connect(tx) => {

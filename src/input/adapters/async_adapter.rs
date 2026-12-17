@@ -1,24 +1,21 @@
 use crate::input::AudioStreamError;
 use async_trait::async_trait;
-use flume::{Receiver, RecvError, Sender, TryRecvError};
+use flume::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use futures::{future::Either, stream::FuturesUnordered, FutureExt, StreamExt};
 use parking_lot::Mutex;
 use ringbuf::{storage::Heap, traits::*, *};
 use std::{
     io::{
-        Error as IoError,
-        ErrorKind as IoErrorKind,
-        Read,
-        Result as IoResult,
-        Seek,
-        SeekFrom,
-        Write,
+        Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write,
     },
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
+
+const ADAPTER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 use symphonia_core::io::MediaSource;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt},
@@ -188,15 +185,32 @@ impl AsyncAdapterStream {
         stream
     }
 
-    fn handle_messages(&self, op: Operation) -> Option<AdapterResponse> {
+    fn handle_messages(&self, op: Operation) -> IoResult<Option<AdapterResponse>> {
+        self.handle_messages_with_timeout(op, ADAPTER_WAIT_TIMEOUT)
+    }
+
+    fn handle_messages_with_timeout(
+        &self,
+        op: Operation,
+        timeout: Duration,
+    ) -> IoResult<Option<AdapterResponse>> {
         loop {
             let msg = if op.will_block() {
-                self.resp_rx.recv().ok()
+                match self.resp_rx.recv_timeout(timeout) {
+                    Ok(m) => Some(m),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                    Err(RecvTimeoutError::Timeout) => {
+                        return Err(IoError::new(
+                            IoErrorKind::TimedOut,
+                            "async media source timed out waiting for data",
+                        ));
+                    },
+                }
             } else {
                 self.resp_rx.try_recv().ok()
             };
 
-            let Some(msg) = msg else { break None };
+            let Some(msg) = msg else { break Ok(None) };
 
             // state changes
             match &msg {
@@ -210,7 +224,7 @@ impl AsyncAdapterStream {
             }
 
             if op.expected_msg(&msg) {
-                break Some(msg);
+                break Ok(Some(msg));
             }
         }
     }
@@ -236,7 +250,7 @@ impl Read for AsyncAdapterStream {
         loop {
             let block = !(self.bytes_known_present.load(Ordering::Relaxed)
                 || self.finalised.load(Ordering::Relaxed));
-            drop(self.handle_messages(Operation::Read { block }));
+            self.handle_messages(Operation::Read { block })?;
 
             let mut rb = self.bytes_out.lock();
             match rb.read(buf) {
@@ -278,7 +292,7 @@ impl Seek for AsyncAdapterStream {
         // wait for async to tell us that it has stopped writing,
         // then clear buf and allow async to write again.
         self.finalised.store(false, Ordering::Relaxed);
-        match self.handle_messages(Operation::Seek) {
+        match self.handle_messages(Operation::Seek)? {
             Some(AdapterResponse::SeekClear) => {},
             None => self.check_dropped().map(|()| unreachable!())?,
             _ => unreachable!(),
@@ -290,7 +304,7 @@ impl Seek for AsyncAdapterStream {
 
         _ = self.req_tx.send(AdapterRequest::SeekCleared);
 
-        match self.handle_messages(Operation::Seek) {
+        match self.handle_messages(Operation::Seek)? {
             Some(AdapterResponse::SeekResult(a)) => a,
             None => self.check_dropped().map(|()| unreachable!()),
             _ => unreachable!(),
@@ -308,7 +322,7 @@ impl MediaSource for AsyncAdapterStream {
 
         _ = self.req_tx.send(AdapterRequest::ByteLen);
 
-        match self.handle_messages(Operation::Len) {
+        match self.handle_messages(Operation::Len).ok().flatten() {
             Some(AdapterResponse::ByteLen(a)) => a,
             None => self.check_dropped().ok().map(|()| unreachable!()),
             _ => unreachable!(),
@@ -381,5 +395,35 @@ pub trait AsyncMediaSource: AsyncRead + AsyncSeek + Send + Sync + Unpin {
         _offset: u64,
     ) -> Result<Box<dyn AsyncMediaSource>, AudioStreamError> {
         Err(AudioStreamError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_adapter_wait_times_out_instead_of_hanging() {
+        let (_bytes_in, bytes_out) = SharedRb::<Heap<u8>>::new(64).split();
+        let (req_tx, _req_rx) = flume::unbounded();
+        let (_resp_tx, resp_rx) = flume::unbounded();
+        let stream = AsyncAdapterStream {
+            bytes_out: Mutex::new(bytes_out),
+            can_seek: false,
+            finalised: AtomicBool::new(false),
+            bytes_known_present: AtomicBool::new(false),
+            req_tx,
+            resp_rx,
+            notify_tx: Arc::new(Notify::new()),
+        };
+
+        let err = stream
+            .handle_messages_with_timeout(
+                Operation::Read { block: true },
+                Duration::from_millis(20),
+            )
+            .err()
+            .expect("stalled async source must return TimedOut");
+        assert_eq!(err.kind(), IoErrorKind::TimedOut);
     }
 }

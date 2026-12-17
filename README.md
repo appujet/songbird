@@ -21,43 +21,30 @@ The library offers:
 Songbird's gateway functionality requires you to specify the `GUILD_VOICE_STATES` intent.
 
 ## Codec support
-Songbird supports all [codecs and formats provided by Symphonia] (pure-Rust), with Opus support
-provided by [opus2] (an FFI wrapper for libopus).
+Songbird supports all [codecs and formats provided by Symphonia] (pure-Rust), with Opus encoding and decoding provided by pure-Rust [opus-rs] (zero C / `libopus` dependencies).
 
-**By default, *Songbird will not request any codecs from Symphonia*.** To change this, in your own
-project you will need to depend on Symphonia as well.
+**By default, *Songbird will not request any codecs from Symphonia*.** To include additional codecs or enable the built-in `all-codecs` feature:
 
 ```toml
-# Including songbird alone gives you support for Opus via the DCA file format.
+# Including songbird alone gives you pure-Rust Opus encode/decode and DCA passthrough.
 [dependencies.songbird]
-version = "0.5"
-features = ["builtin-queue"]
+version = "0.6.1"
+features = ["driver", "rustls", "tungstenite", "all-codecs"]
 
-# To get additional codecs, you *must* add Symphonia yourself.
-# This includes the default formats (MKV/WebM, Ogg, Wave) and codecs (FLAC, PCM, Vorbis)...
+# Or select specific Symphonia codecs yourself:
 [dependencies.symphonia]
 version = "0.5"
-features = ["aac", "mp3", "isomp4", "alac"] # ...as well as any extras you need!
+features = ["aac", "mp3", "isomp4", "alac"]
 ```
 
+## Audio filters & crossfade
+Songbird's driver and mixer provide:
+ * Pure-Rust per-track `AudioFilter` processing (`TrackHandle::set_filter` / `clear_filters`), with zero-allocation buffer swaps on the mixer hot path.
+ * Native mixer crossfading (`Driver::crossfade`) with configurable duration, gain curves, and gapless queued handoff.
+
 ## Dependencies
-Songbird needs a few system dependencies before you can use it.
-
-- Opus - Audio codec that Discord uses.
-[opus2] will use installed libopus binaries if available via pkgconf on Linux/MacOS, otherwise you will need to install cmake to build opus from source.
-This is always the case on Windows.
-For Unix systems, you can install the library with `apt install libopus-dev` on Ubuntu or `pacman -S opus` on Arch Linux.
-If you do not have it installed it will be built for you. However, you will need a C compiler and the GNU autotools installed.
-Again, these can be installed with `apt install build-essential autoconf automake libtool m4` on Ubuntu or `pacman -S base-devel` on Arch Linux.
-
-This is a required dependency. Songbird cannot work without it.
-
-- yt-dlp / youtube-dl / (similar forks) - Audio/Video download tool.
-yt-dlp can be installed [according to the installation instructions on the main repo].
-You can install youtube-dl with Python's package manager, pip, which we recommend for youtube-dl. You can do it with the command `pip install youtube_dl`.
-Alternatively, you can install it with your system's package manager, `apt install youtube-dl` on Ubuntu or `pacman -S youtube-dl` on Arch Linux.
-
-This is an optional dependency for users, but is required as a dev-dependency. It allows Songbird to download audio/video sources from the Internet from a variety of webpages, which it will convert to the Opus audio format Discord uses.
+- **Zero C codec/TLS dependencies in the driver**: Opus uses [opus-rs] and `rustls` enables WebPKI roots without bundling `ring` or `aws-lc-rs`, so the application can install any `rustls::crypto::CryptoProvider` (for example `rustls-rustcrypto` for 100% pure-Rust TLS).
+- **yt-dlp / youtube-dl (optional)**: Only needed if using the `YoutubeDl` external process source.
 
 ## Examples
 Full examples showing various types of functionality and integrations can be found in [this crate's examples directory].
@@ -75,8 +62,7 @@ Songbird's logo is based upon the copyright-free image ["Black-Capped Chickadee"
 [this crate's examples directory]: https://github.com/serenity-rs/songbird/tree/current/examples
 [our contributor guidelines]: CONTRIBUTING.md
 [codecs and formats provided by Symphonia]: https://github.com/pdeljanov/Symphonia#formats-demuxers
-[opus2]: https://github.com/cijiugechu/opus2
-[according to the installation instructions on the main repo]: https://github.com/yt-dlp/yt-dlp#installation
+[opus-rs]: https://github.com/restsend/opus-rs
 
 <!-- Badges -->
 [crates.io]: https://crates.io/crates/songbird

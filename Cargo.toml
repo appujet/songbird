@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 authors = ["Kyle Simpson <kyleandrew.simpson@gmail.com>"]
 description = "An async Rust library for the Discord voice API."
@@ -17,13 +19,13 @@ version = "0.6.1"
 aead = { optional = true, version = "0.5.2" }
 aes-gcm = { optional = true, version = "0.10.3" }
 async-trait = { optional = true, version = "0.1" }
-opus2 = { optional = true, version = "0.4.0" }
+opus-rs = { optional = true, version = "=0.1.41" }
 byteorder = { optional = true, version = "1" }
 bytes = { optional = true, version = "1" }
 chacha20poly1305 = { optional = true, version = "0.10.1" }
 crypto-common = { optional = true, features = ["std"], version = "0.1" }
 dashmap = { optional = true, version = "6.1.0" }
-davey = { optional = true, version = "0.1.2" }
+davey = { optional = true, version = "0.2" }
 derivative = "2"
 discortp = { default-features = false, features = [
     "discord",
@@ -40,7 +42,7 @@ rand = { optional = true, version = "0.9" }
 reqwest = { default-features = false, features = [
     "stream",
 ], optional = true, version = "0.12.2" }
-ringbuf = { optional = true, version = "0.4" }
+ringbuf = { optional = true, version = "0.5" }
 rubato = { optional = true, version = "0.16" }
 rusty_pool = { optional = true, version = "0.7" }
 serde = { version = "1", features = ["derive"] }
@@ -98,7 +100,7 @@ driver = [
     "dep:aead",
     "dep:aes-gcm",
     "dep:async-trait",
-    "dep:opus2",
+    "dep:opus-rs",
     "dep:byteorder",
     "dep:bytes",
     "dep:chacha20poly1305",
@@ -135,11 +137,9 @@ driver = [
     "tokio?/time",
 ]
 rustls = [
-    "reqwest?/rustls-tls",
+    "reqwest?/rustls-tls-webpki-roots-no-provider",
     "serenity?/rustls_backend",
-    "stream_lib?/rustls-tls",
     "tokio-tungstenite?/rustls-tls-webpki-roots",
-    "tokio-websockets?/ring",
     "tokio-websockets?/rustls-native-roots",
     "twilight-gateway?/rustls-native-roots",
 ]
@@ -157,6 +157,18 @@ twilight = ["dep:twilight-gateway", "dep:twilight-model"]
 
 # Behaviour altering features.
 builtin-queue = []
+plaintext-gateway = []
+all-codecs = [
+    "symphonia?/aac",
+    "symphonia?/alac",
+    "symphonia?/flac",
+    "symphonia?/isomp4",
+    "symphonia?/mkv",
+    "symphonia?/mp3",
+    "symphonia?/ogg",
+    "symphonia?/pcm",
+    "symphonia?/wav",
+]
 receive = ["dep:bytes", "discortp?/demux", "discortp?/rtcp"]
 
 # Used for docgen/testing/benchmarking.

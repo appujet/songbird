@@ -72,7 +72,10 @@ pub fn mix_symph_indiv(
                     let sample_ct = if buf.is_empty() || buf.len() > i32::MAX as usize {
                         None
                     } else {
-                        Some(opus2::packet::get_nb_samples(buf, SAMPLE_RATE))
+                        Some(crate::driver::opus::packet::get_nb_samples(
+                            buf,
+                            SAMPLE_RATE,
+                        ))
                     };
 
                     // We don't actually block passthrough until a few violations are
@@ -123,13 +126,19 @@ pub fn mix_symph_indiv(
                 }
 
                 // Luckily, we make use of the WHOLE input buffer here.
-                resampler
+                if resampler
                     .process_into_buffer(
                         &resample_scratch.planes().planes()[..*chan_c],
                         rs_out_buf,
                         None,
                     )
-                    .unwrap();
+                    .is_err()
+                {
+                    track_status = MixStatus::Errored(symphonia_core::errors::Error::DecodeError(
+                        "resampler tail processing failed",
+                    ));
+                    break;
+                }
 
                 // Calculate true end position using sample rate math
                 let ratio = (rs_out_buf[0].len() as f32) / (resample_scratch.frames() as f32);
@@ -208,9 +217,16 @@ pub fn mix_symph_indiv(
                     local_state.inner_pos += needed_in_frames;
                     local_state.inner_pos %= pkt_frames;
 
-                    resampler
+                    if resampler
                         .process_into_buffer(&refs, rs_out_buf, None)
-                        .unwrap();
+                        .is_err()
+                    {
+                        track_status =
+                            MixStatus::Errored(symphonia_core::errors::Error::DecodeError(
+                                "resampler processing failed",
+                            ));
+                        break;
+                    }
                 } else {
                     unreachable!()
                 }
@@ -218,7 +234,27 @@ pub fn mix_symph_indiv(
                 // We either lack enough samples, or have the wrong data format, forcing
                 // a conversion/copy into the buffer.
                 let old_scratch_len = resample_scratch.frames();
-                let missing_frames = needed_in_frames - old_scratch_len;
+                if needed_in_frames > resample_scratch.capacity()
+                    || resample_scratch.spec().channels.count() != chan_c
+                {
+                    let mut grown = AudioBuffer::<f32>::new(
+                        needed_in_frames.max(resample_scratch.capacity()) as u64,
+                        *source_packet.spec(),
+                    );
+                    if old_scratch_len > 0 {
+                        grown.render_reserved(Some(old_scratch_len));
+                        for (dst, src) in grown
+                            .planes_mut()
+                            .planes()
+                            .iter_mut()
+                            .zip(resample_scratch.planes().planes().iter())
+                        {
+                            dst[..old_scratch_len].copy_from_slice(&src[..old_scratch_len]);
+                        }
+                    }
+                    *resample_scratch = grown;
+                }
+                let missing_frames = needed_in_frames.saturating_sub(old_scratch_len);
                 let frames_to_take = available_frames.min(missing_frames);
 
                 resample_scratch.render_reserved(Some(frames_to_take));
@@ -234,13 +270,20 @@ pub fn mix_symph_indiv(
                 local_state.inner_pos %= pkt_frames;
 
                 if resample_scratch.frames() == needed_in_frames {
-                    resampler
+                    if resampler
                         .process_into_buffer(
                             &resample_scratch.planes().planes()[..chan_c],
                             rs_out_buf,
                             None,
                         )
-                        .unwrap();
+                        .is_err()
+                    {
+                        track_status =
+                            MixStatus::Errored(symphonia_core::errors::Error::DecodeError(
+                                "resampler chunk processing failed",
+                            ));
+                        break;
+                    }
                     resample_scratch.clear();
                     resample_in_progress = false;
                 } else {

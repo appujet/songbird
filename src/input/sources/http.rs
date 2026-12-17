@@ -1,16 +1,13 @@
 use crate::input::{
-    AsyncAdapterStream,
-    AsyncMediaSource,
-    AudioStream,
-    AudioStreamError,
-    Compose,
-    Input,
+    AsyncAdapterStream, AsyncMediaSource, AudioStream, AudioStreamError, Compose, Input,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use pin_project::pin_project;
 use reqwest::{
-    header::{HeaderMap, ACCEPT_RANGES, CONTENT_LENGTH, RANGE, RETRY_AFTER},
+    header::{
+        HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, RANGE, RETRY_AFTER,
+    },
     Client,
 };
 use std::{
@@ -22,6 +19,22 @@ use std::{
 use symphonia_core::io::MediaSource;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio_util::io::StreamReader;
+
+/// Shared HTTP client wrapper for [`HttpRequest`].
+#[derive(Clone, Debug, Default)]
+pub struct HttpClient(Client);
+
+impl HttpClient {
+    /// Builds a shared HTTP client using `timeout` for connect and a bounded read idle timeout.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, AudioStreamError> {
+        Client::builder()
+            .connect_timeout(timeout)
+            .read_timeout(timeout.max(Duration::from_secs(15)))
+            .build()
+            .map(Self)
+            .map_err(|e| AudioStreamError::Fail(Box::new(e)))
+    }
+}
 
 /// A lazily instantiated HTTP request.
 #[derive(Clone, Debug)]
@@ -56,6 +69,26 @@ impl HttpRequest {
             headers,
             content_length: None,
         }
+    }
+
+    #[must_use]
+    /// Create a lazy HTTP request from a shared [`HttpClient`] and string header pairs.
+    pub fn with_client_headers<I, K, V>(client: &HttpClient, request: String, headers: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            if let (Ok(k), Ok(v)) = (
+                HeaderName::from_bytes(name.as_ref().as_bytes()),
+                HeaderValue::from_str(value.as_ref()),
+            ) {
+                map.insert(k, v);
+            }
+        }
+        Self::new_with_headers(client.0.clone(), request, map)
     }
 
     async fn create_stream(&mut self, offset: Option<u64>) -> Result<HttpStream, AudioStreamError> {

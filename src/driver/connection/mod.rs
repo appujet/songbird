@@ -8,15 +8,13 @@ use super::{
         message::*,
         ws::{self as ws_task, AuxNetwork},
     },
-    Config,
-    CryptoMode,
+    Config, CryptoMode,
 };
 use crate::{
     constants::*,
     model::{
         payload::{Identify, Resume, SelectProtocol},
-        Event as GatewayEvent,
-        ProtocolData,
+        Event as GatewayEvent, ProtocolData,
     },
     ws::WsStream,
     ConnectionInfo,
@@ -26,7 +24,10 @@ use error::{Error, Result};
 use flume::Sender;
 use serenity_voice_model::payload::DaveMlsKeyPackage;
 use socket2::Socket;
-use std::sync::{atomic::AtomicU16, Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicI64, AtomicU16, Ordering},
+    Arc, RwLock,
+};
 use std::{net::IpAddr, num::NonZeroU16, str::FromStr};
 use tokio::{net::UdpSocket, spawn, time::timeout};
 use tracing::{debug, info, instrument};
@@ -44,15 +45,16 @@ impl Connection {
         interconnect: &Interconnect,
         config: &Config,
         idx: usize,
+        ping: Arc<AtomicI64>,
     ) -> Result<Connection> {
         if let Some(t) = config.driver_timeout {
             timeout(
                 t.into(),
-                Connection::new_inner(info, interconnect, config, idx),
+                Connection::new_inner(info, interconnect, config, idx, ping),
             )
             .await?
         } else {
-            Connection::new_inner(info, interconnect, config, idx).await
+            Connection::new_inner(info, interconnect, config, idx, ping).await
         }
     }
 
@@ -61,6 +63,7 @@ impl Connection {
         interconnect: &Interconnect,
         config: &Config,
         idx: usize,
+        ping: Arc<AtomicI64>,
     ) -> Result<Connection> {
         let url = generate_url(&info.endpoint)?;
 
@@ -247,6 +250,7 @@ impl Connection {
             hello.heartbeat_interval,
             idx,
             info.clone(),
+            ping.clone(),
             #[cfg(not(feature = "receive"))]
             dave_session,
             #[cfg(not(feature = "receive"))]
@@ -273,6 +277,8 @@ impl Connection {
             dave_session,
             dave_protocol_version,
         ));
+
+        ping.store(0, Ordering::Release);
 
         Ok(Connection {
             info,
@@ -352,6 +358,11 @@ impl Drop for Connection {
 }
 
 fn generate_url(endpoint: &str) -> Result<Url> {
+    #[cfg(feature = "plaintext-gateway")]
+    if let Some(rest) = endpoint.strip_prefix("plaintext://") {
+        return Url::parse(&format!("ws://{rest}/?v={VOICE_GATEWAY_VERSION}"))
+            .or(Err(Error::EndpointUrl));
+    }
     Url::parse(&format!("wss://{endpoint}/?v={VOICE_GATEWAY_VERSION}")).or(Err(Error::EndpointUrl))
 }
 

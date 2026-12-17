@@ -685,6 +685,7 @@ fn rebuild_if_err<T>(
     idx: usize,
 ) {
     if let Err(e) = res {
+        tracing::warn!("Mixer tick error (idx {}): {:?}", idx, e);
         cull_markers[idx] |= mixer
             .do_rebuilds(
                 e.should_trigger_interconnect_rebuild(),

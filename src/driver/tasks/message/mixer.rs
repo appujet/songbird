@@ -5,7 +5,7 @@ use super::UdpRxMessage;
 use super::{Interconnect, TrackContext, WsMessage};
 
 use crate::{
-    driver::{crypto::Cipher, Bitrate, Config, CryptoState},
+    driver::{crypto::Cipher, AudioFilter, Bitrate, Config, CrossfadeSpec, CryptoState},
     input::{AudioStreamError, Compose, Parsed},
 };
 use flume::Sender;
@@ -28,8 +28,11 @@ pub struct MixerConnection {
 pub enum MixerMessage {
     AddTrack(Box<TrackContext>),
     SetTrack(Option<Box<TrackContext>>),
+    Crossfade(Box<TrackContext>, CrossfadeSpec),
+    SetCrossfadeVolume(f32),
 
     SetBitrate(Bitrate),
+    SetFilters(Vec<Box<dyn AudioFilter>>),
     SetConfig(Config),
     SetMute(bool),
 
@@ -48,7 +51,7 @@ impl MixerMessage {
     pub fn is_mixer_maybe_live(&self) -> bool {
         matches!(
             self,
-            Self::AddTrack(_) | Self::SetTrack(Some(_)) | Self::SetConn(..)
+            Self::AddTrack(_) | Self::SetTrack(Some(_)) | Self::Crossfade(..) | Self::SetConn(..)
         )
     }
 }

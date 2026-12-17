@@ -109,6 +109,9 @@ impl From<&ConnectionError> for DisconnectReason {
 
 impl From<&WsError> for DisconnectReason {
     fn from(e: &WsError) -> Self {
+        if matches!(e, WsError::TimedOut) {
+            return Self::TimedOut;
+        }
         Self::WsClosed(match e {
             #[cfg(feature = "tungstenite")]
             WsError::WsClosed(Some(frame)) => match frame.code {

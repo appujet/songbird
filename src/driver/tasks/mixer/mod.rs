@@ -17,10 +17,16 @@ use super::{
 };
 use crate::{
     constants::*,
-    driver::{CryptoMode, MixMode},
+    driver::{
+        opus::{Application as CodingMode, Bitrate, Encoder as OpusEncoder, SoftClip},
+        AudioFilter, CryptoMode, FadeCurve, MixMode,
+    },
     events::EventStore,
     input::{Input, Parsed},
-    tracks::{Action, LoopState, PlayError, PlayMode, TrackCommand, TrackHandle, TrackState, View},
+    tracks::{
+        Action, LoopState, PlayError, PlayMode, ReadyState, TrackCommand, TrackHandle, TrackState,
+        View,
+    },
     Config,
 };
 use discortp::{
@@ -29,15 +35,25 @@ use discortp::{
     MutablePacket,
 };
 use flume::{Receiver, SendError, Sender, TryRecvError};
-use opus2::{Application as CodingMode, Bitrate, Encoder as OpusEncoder, SoftClip};
 use rand::random;
 use rubato::{FftFixedOut, Resampler};
 use std::{
+    collections::VecDeque,
     io::Write,
     result::Result as StdResult,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
+use uuid::Uuid;
+
+struct ActiveCrossfade {
+    out_uuid: Uuid,
+    in_uuid: Uuid,
+    elapsed: Duration,
+    duration: Duration,
+    curve: FadeCurve,
+    master_volume: f32,
+}
 use symphonia_core::{
     audio::{AudioBuffer, AudioBufferRef, Layout, SampleBuffer, Signal, SignalSpec},
     codecs::CODEC_TYPE_OPUS,
@@ -80,6 +96,12 @@ pub struct Mixer {
     sample_buffer: SampleBuffer<f32>,
     symph_mix: AudioBuffer<f32>,
     resample_scratch: AudioBuffer<f32>,
+
+    filters: Vec<Box<dyn AudioFilter>>,
+    filter_scratch_a: Vec<f32>,
+    filter_scratch_b: Vec<f32>,
+    filter_ring: VecDeque<f32>,
+    crossfade: Option<ActiveCrossfade>,
 
     #[cfg(test)]
     pub remaining_loops: Option<u64>,
@@ -167,6 +189,12 @@ impl Mixer {
             symph_mix,
             resample_scratch,
 
+            filters: Vec::new(),
+            filter_scratch_a: Vec::with_capacity(STEREO_FRAME_SIZE * 4),
+            filter_scratch_b: Vec::with_capacity(STEREO_FRAME_SIZE * 4),
+            filter_ring: VecDeque::with_capacity(STEREO_FRAME_SIZE * 8),
+            crossfade: None,
+
             #[cfg(test)]
             remaining_loops: None,
             #[cfg(test)]
@@ -227,6 +255,11 @@ impl Mixer {
             MixerMessage::SetTrack(t) => {
                 self.tracks.clear();
                 self.track_handles.clear();
+                self.filter_ring.clear();
+                self.crossfade = None;
+                for filter in &mut self.filters {
+                    filter.reset();
+                }
 
                 let mut out = self.fire_event(EventMessage::RemoveAllTracks);
 
@@ -240,10 +273,39 @@ impl Mixer {
 
                 out
             },
+            MixerMessage::Crossfade(mut in_ctx, spec) => {
+                let in_uuid = in_ctx.track.uuid;
+                in_ctx.track.volume = 0.0;
+                self.crossfade = (!spec.duration.is_zero()).then_some(ActiveCrossfade {
+                    out_uuid: spec.out_uuid,
+                    in_uuid,
+                    elapsed: Duration::ZERO,
+                    duration: spec.duration,
+                    curve: spec.curve,
+                    master_volume: spec.master_volume,
+                });
+                self.add_track(*in_ctx)
+            },
+            MixerMessage::SetCrossfadeVolume(master_volume) => {
+                if let Some(cf) = &mut self.crossfade {
+                    cf.master_volume = master_volume;
+                }
+                Ok(())
+            },
             MixerMessage::SetBitrate(b) => {
                 self.bitrate = b;
                 if let Err(e) = self.set_bitrate(b) {
                     error!("Failed to update bitrate {:?}", e);
+                }
+                Ok(())
+            },
+            MixerMessage::SetFilters(filters) => {
+                self.filters = filters;
+                self.filter_ring.clear();
+                for track in &mut self.tracks {
+                    if track.mix_state.passthrough == Passthrough::Active {
+                        track.mix_state.passthrough = Passthrough::Inactive;
+                    }
                 }
                 Ok(())
             },
@@ -499,38 +561,36 @@ impl Mixer {
     #[inline]
     pub(crate) fn test_signal_empty_tick(&self) {
         match &self.config.override_connection {
-            Some(OutputMode::Raw(tx)) =>
-                drop(tx.send(crate::driver::test_config::TickMessage::NoEl)),
-            Some(OutputMode::Rtp(tx)) =>
-                drop(tx.send(crate::driver::test_config::TickMessage::NoEl)),
+            Some(OutputMode::Raw(tx)) => {
+                drop(tx.send(crate::driver::test_config::TickMessage::NoEl))
+            },
+            Some(OutputMode::Rtp(tx)) => {
+                drop(tx.send(crate::driver::test_config::TickMessage::NoEl))
+            },
             None => {},
         }
     }
 
     pub fn crypto_mode(&self) -> CryptoMode {
-        let mode = self.conn_active.as_ref().map(|v| v.crypto_state.kind());
-        if cfg!(not(test)) {
-            mode.expect("Shouldn't be mixing packets without access to a cipher + UDP dest.")
-        } else {
-            mode.unwrap_or_else(|| self.config.crypto_mode)
-        }
+        self.conn_active
+            .as_ref()
+            .map_or(self.config.crypto_mode, |v| v.crypto_state.kind())
     }
 
     #[inline]
     pub fn mix_and_build_packet(&mut self, packet: &mut [u8]) -> Result<usize> {
-        // symph_mix is an `AudioBuffer` (planar format), we need to convert this
-        // later into an interleaved `SampleBuffer` for libopus.
-        self.symph_mix.clear();
-        self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
-        self.resample_scratch.clear();
+        self.step_crossfade();
 
         // Walk over all the audio files, combining into one audio frame according
         // to volume, play state, etc.
-        let mut mix_len = {
+        let mut mix_len = if self.has_active_filters() {
+            self.mix_with_filters(packet)
+        } else {
+            self.symph_mix.clear();
+            self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
+            self.resample_scratch.clear();
             let out = self.mix_tracks(packet);
-
             self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
-
             out
         };
 
@@ -619,10 +679,9 @@ impl Mixer {
     fn prep_packet(&mut self, mix_len: MixType, packet: &mut [u8]) -> Result<usize> {
         let send_buffer = self.sample_buffer.samples();
 
-        let conn = self
-            .conn_active
-            .as_mut()
-            .expect("Shouldn't be mixing packets without access to a cipher + UDP dest.");
+        let Some(conn) = self.conn_active.as_mut() else {
+            return Ok(0);
+        };
 
         let mut rtp = MutableRtpPacket::new(packet).expect(
             "FATAL: Too few bytes in self.packet for RTP header.\
@@ -647,6 +706,10 @@ impl Mixer {
         if conn.dave_protocol_version.load(Ordering::Relaxed) != 0 {
             if let Some(ref mut dave_session) = *conn.dave_session.write().unwrap() {
                 if dave_session.is_ready() {
+                    if !dave_session.can_encrypt() {
+                        return Ok(0);
+                    }
+
                     let encrypted = dave_session
                         .encrypt_opus(
                             &payload[first_payload_byte..first_payload_byte + payload_len],
@@ -700,10 +763,9 @@ impl Mixer {
 
     #[inline]
     fn send_packet_(&self, packet: &[u8]) -> Result<()> {
-        let conn = self
-            .conn_active
-            .as_ref()
-            .expect("Shouldn't be mixing packets without access to a cipher + UDP dest.");
+        let Some(conn) = self.conn_active.as_ref() else {
+            return Ok(());
+        };
 
         #[cfg(test)]
         if let Some(OutputMode::Rtp(tx)) = &self.config.override_connection {
@@ -755,6 +817,65 @@ impl Mixer {
         }
     }
 
+    fn step_crossfade(&mut self) {
+        let Some(mut cf) = self.crossfade.take() else {
+            return;
+        };
+        let out_idx = self
+            .track_handles
+            .iter()
+            .position(|h| h.uuid() == cf.out_uuid);
+        let in_idx = self
+            .track_handles
+            .iter()
+            .position(|h| h.uuid() == cf.in_uuid);
+        let (Some(oi), Some(ii)) = (out_idx, in_idx) else {
+            for idx in out_idx.into_iter().chain(in_idx) {
+                self.tracks[idx].volume = cf.master_volume;
+                drop(self.fire_event(EventMessage::ChangeState(
+                    idx,
+                    TrackStateChange::Volume(cf.master_volume),
+                )));
+            }
+            return;
+        };
+        if self.tracks[oi].playing.is_done() || self.tracks[ii].playing.is_done() {
+            let survivor = if self.tracks[oi].playing.is_done() {
+                ii
+            } else {
+                oi
+            };
+            self.tracks[survivor].volume = cf.master_volume;
+            drop(self.fire_event(EventMessage::ChangeState(
+                survivor,
+                TrackStateChange::Volume(cf.master_volume),
+            )));
+            return;
+        }
+        if !self.tracks[oi].playing.is_playing()
+            || !self.tracks[ii].playing.is_playing()
+            || self.tracks[ii].input.ready_state() != ReadyState::Playable
+        {
+            self.crossfade = Some(cf);
+            return;
+        }
+
+        cf.elapsed = cf.elapsed.saturating_add(TIMESTEP_LENGTH);
+        let progress = (cf.elapsed.as_secs_f64() / cf.duration.as_secs_f64()).min(1.0);
+        self.tracks[oi].volume = cf.master_volume * cf.curve.ease_out(progress) as f32;
+        self.tracks[ii].volume = cf.master_volume * cf.curve.ease(progress) as f32;
+        if cf.elapsed >= cf.duration {
+            self.tracks[ii].volume = cf.master_volume;
+            self.tracks[oi].playing = PlayMode::Stop;
+            drop(self.fire_event(EventMessage::ChangeState(
+                ii,
+                TrackStateChange::Volume(cf.master_volume),
+            )));
+        } else {
+            self.crossfade = Some(cf);
+        }
+    }
+
     #[inline]
     fn mix_tracks(&mut self, packet: &mut [u8]) -> MixType {
         // Get a slice of bytes to write in data for Opus packet passthrough.
@@ -779,7 +900,9 @@ impl Mixer {
                 last_live_vol = track.volume;
             }
         }
-        let do_passthrough = num_live == 1 && (last_live_vol - 1.0).abs() < f32::EPSILON;
+        let do_passthrough = !self.has_active_filters()
+            && num_live == 1
+            && (last_live_vol - 1.0).abs() < f32::EPSILON;
 
         let mut len = 0;
         for (i, track) in self.tracks.iter_mut().enumerate() {
@@ -856,8 +979,9 @@ impl Mixer {
             // to recreate? Probably not doable in the general case.
             match status {
                 MixStatus::Live => track.step_frame(),
-                MixStatus::Errored(e) =>
-                    track.playing = PlayMode::Errored(PlayError::Decode(e.into())),
+                MixStatus::Errored(e) => {
+                    track.playing = PlayMode::Errored(PlayError::Decode(e.into()))
+                },
                 MixStatus::Ended if track.do_loop() => {
                     drop(self.track_handles[i].seek(Duration::default()));
                     if !self.prevent_events {
@@ -880,5 +1004,316 @@ impl Mixer {
         }
 
         MixType::MixedPcm(len)
+    }
+
+    #[inline]
+    fn has_active_filters(&self) -> bool {
+        self.filters.iter().any(|filter| !filter.is_idle())
+    }
+
+    fn mix_with_filters(&mut self, packet: &mut [u8]) -> MixType {
+        const MAX_FILTER_PULLS: usize = 4;
+
+        let channels = self.config.mix_mode.channels();
+        let frame_samples = self.config.mix_mode.sample_count_in_frame();
+
+        for _ in 0..MAX_FILTER_PULLS {
+            if self.filter_ring.len() >= frame_samples {
+                break;
+            }
+            if self.drain_pending_filters(channels) {
+                continue;
+            }
+
+            self.symph_mix.clear();
+            self.symph_mix.render_reserved(Some(MONO_FRAME_SIZE));
+            self.resample_scratch.clear();
+
+            let mixed = self.mix_tracks(packet);
+            match mixed {
+                MixType::MixedPcm(n) if n > 0 => {
+                    self.sample_buffer.copy_interleaved_typed(&self.symph_mix);
+                    for plane in self.symph_mix.planes_mut().planes() {
+                        plane.fill(0.0);
+                    }
+                    let used = n * channels;
+                    self.filter_scratch_a.clear();
+                    self.filter_scratch_a
+                        .extend_from_slice(&self.sample_buffer.samples()[..used]);
+                    self.apply_filter_chain();
+                    self.filter_ring.extend(self.filter_scratch_a.drain(..));
+                },
+                MixType::MixedPcm(_) => {
+                    if !self.drain_pending_filters(channels) {
+                        break;
+                    }
+                },
+                MixType::Passthrough(_) => {
+                    // Passthrough is disabled when active filters are present.
+                    break;
+                },
+            }
+        }
+
+        if self.filter_ring.is_empty() {
+            return MixType::MixedPcm(0);
+        }
+
+        let dst = self.sample_buffer.samples_mut();
+        let take = self.filter_ring.len().min(frame_samples);
+        for slot in &mut dst[..take] {
+            *slot = self.filter_ring.pop_front().unwrap_or(0.0);
+        }
+        if take < frame_samples {
+            dst[take..frame_samples].fill(0.0);
+        }
+
+        MixType::MixedPcm(MONO_FRAME_SIZE)
+    }
+
+    fn apply_filter_chain(&mut self) {
+        let channels = self.config.mix_mode.channels();
+        for filter in &mut self.filters {
+            if filter.is_idle() {
+                continue;
+            }
+            self.filter_scratch_b.clear();
+            let written_frames =
+                filter.process(&self.filter_scratch_a, &mut self.filter_scratch_b, channels);
+            self.filter_scratch_b.truncate(written_frames * channels);
+            std::mem::swap(&mut self.filter_scratch_a, &mut self.filter_scratch_b);
+            if self.filter_scratch_a.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn drain_pending_filters(&mut self, channels: usize) -> bool {
+        let mut drained_any = false;
+        let len = self.filters.len();
+        for idx in 0..len {
+            if self.filters[idx].is_idle() || !self.filters[idx].has_pending() {
+                continue;
+            }
+            self.filter_scratch_a.clear();
+            let written = self.filters[idx].drain_pending(
+                &mut self.filter_scratch_a,
+                MONO_FRAME_SIZE,
+                channels,
+            );
+            self.filter_scratch_a.truncate(written * channels);
+            if self.filter_scratch_a.is_empty() {
+                continue;
+            }
+            for downstream in &mut self.filters[idx + 1..] {
+                if downstream.is_idle() {
+                    continue;
+                }
+                self.filter_scratch_b.clear();
+                let next_frames = downstream.process(
+                    &self.filter_scratch_a,
+                    &mut self.filter_scratch_b,
+                    channels,
+                );
+                self.filter_scratch_b.truncate(next_frames * channels);
+                std::mem::swap(&mut self.filter_scratch_a, &mut self.filter_scratch_b);
+                if self.filter_scratch_a.is_empty() {
+                    break;
+                }
+            }
+            if !self.filter_scratch_a.is_empty() {
+                self.filter_ring.extend(self.filter_scratch_a.drain(..));
+                drained_any = true;
+                break;
+            }
+        }
+        drained_any
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use crate::constants::test_data::FILE_DCA_TARGET;
+    use crate::driver::{CrossfadeSpec, Driver};
+    use crate::events::{Event, EventContext, EventHandler, TrackEvent};
+    use crate::input::File;
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+
+    struct GainFilter {
+        gain: f32,
+        idle: bool,
+    }
+
+    impl AudioFilter for GainFilter {
+        fn process(&mut self, input: &[f32], output: &mut Vec<f32>, channels: usize) -> usize {
+            output.clear();
+            output.extend(input.iter().map(|s| s * self.gain));
+            input.len() / channels
+        }
+
+        fn reset(&mut self) {}
+
+        fn is_idle(&self) -> bool {
+            self.idle
+        }
+    }
+
+    struct BufferedStretchFilter {
+        calls: Arc<AtomicUsize>,
+        pending: VecDeque<f32>,
+    }
+
+    impl AudioFilter for BufferedStretchFilter {
+        fn process(&mut self, input: &[f32], output: &mut Vec<f32>, channels: usize) -> usize {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            output.clear();
+            // Duplicate every input sample (0.5x stretch rate) to populate pending output.
+            self.pending.extend(input.iter().copied());
+            self.pending.extend(input.iter().copied());
+            self.drain_pending(output, MONO_FRAME_SIZE, channels)
+        }
+
+        fn has_pending(&self) -> bool {
+            !self.pending.is_empty()
+        }
+
+        fn drain_pending(
+            &mut self,
+            output: &mut Vec<f32>,
+            max_frames: usize,
+            channels: usize,
+        ) -> usize {
+            output.clear();
+            let frames = (self.pending.len() / channels).min(max_frames);
+            output.extend(self.pending.drain(..frames * channels));
+            frames
+        }
+
+        fn reset(&mut self) {
+            self.pending.clear();
+        }
+    }
+
+    struct CounterHandler(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl EventHandler for CounterHandler {
+        async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn active_filter_bypasses_passthrough_and_idle_filter_preserves_it() {
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+        driver.set_filters(vec![Box::new(GainFilter {
+            gain: 0.5,
+            idle: true,
+        })]);
+
+        let track = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+
+        t_handle.tick(1);
+        let pkt = t_handle.recv_async().await;
+        assert!(
+            pkt.raw().unwrap().is_passthrough(),
+            "idle filter must allow Opus passthrough"
+        );
+
+        driver.set_filters(vec![Box::new(GainFilter {
+            gain: 0.25,
+            idle: false,
+        })]);
+        // Allow the async driver runner task to forward SetFilters to the mixer thread,
+        // then advance one tick to flush the pre-built frame before reading the filtered one.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        t_handle.tick(1);
+        let _ = t_handle.recv_async().await;
+        t_handle.tick(1);
+        let pkt = t_handle.recv_async().await;
+        assert!(
+            pkt.raw().unwrap().is_mixed_with_nonzero_signal(),
+            "active filter must produce filtered Mixed PCM"
+        );
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn pending_filter_buffer_drains_before_pulling_next_frame() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+        driver.set_filters(vec![Box::new(BufferedStretchFilter {
+            calls: Arc::clone(&calls),
+            pending: VecDeque::new(),
+        })]);
+
+        let track = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        t_handle.ready_track(&track, None).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Tick 4 times (with 1-packet lookahead, up to 5 packets built at 2 output frames
+        // per input frame -> at most 3 calls instead of 5).
+        for _ in 0..4 {
+            t_handle.tick(1);
+            let _ = t_handle.recv_async().await;
+        }
+        assert!(
+            calls.load(Ordering::Acquire) <= 3,
+            "pending buffered frames must be drained before pulling another track frame"
+        );
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(10_000)]
+    async fn native_crossfade_mixes_tracks_and_stops_outgoing() {
+        let (t_handle, config) = Config::test_cfg(true);
+        let mut driver = Driver::new(config);
+
+        let ended = Arc::new(AtomicUsize::new(0));
+        let out_handle = driver.play_input(File::new(FILE_DCA_TARGET).into());
+        let _ = out_handle.add_event(
+            Event::Track(TrackEvent::End),
+            CounterHandler(Arc::clone(&ended)),
+        );
+        t_handle.ready_track(&out_handle, None).await;
+
+        let in_handle = driver.crossfade(
+            File::new(FILE_DCA_TARGET).into(),
+            CrossfadeSpec {
+                out_uuid: out_handle.uuid(),
+                duration: Duration::from_millis(60),
+                curve: FadeCurve::Linear,
+                master_volume: 1.0,
+            },
+        );
+        // Step ticks while the incoming track becomes playable and finishes the 60ms overlap.
+        for _ in 0..30 {
+            t_handle.tick(1);
+            let _ = t_handle.recv_async().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if ended.load(Ordering::Acquire) == 1 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            ended.load(Ordering::Acquire),
+            1,
+            "outgoing track must end after crossfade"
+        );
+        let (info, _) = tokio::join!(in_handle.get_info(), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            t_handle.tick(1);
+            let _ = t_handle.recv_async().await;
+        });
+        assert_eq!(info.unwrap().volume, 1.0);
     }
 }

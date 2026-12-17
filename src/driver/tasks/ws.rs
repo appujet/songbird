@@ -4,10 +4,7 @@ use crate::{
     events::CoreContext,
     model::{
         payload::{Heartbeat, Speaking},
-        CloseCode as VoiceCloseCode,
-        Event as GatewayEvent,
-        FromPrimitive,
-        SpeakingState,
+        CloseCode as VoiceCloseCode, Event as GatewayEvent, FromPrimitive, SpeakingState,
     },
     ws::{Error as WsError, WsStream},
     ConnectionInfo,
@@ -17,20 +14,16 @@ use rand::{distr::Uniform, Rng};
 use serenity_voice_model::{
     id::UserId,
     payload::{
-        DaveMlsCommitWelcome,
-        DaveMlsInvalidCommitWelcome,
-        DaveMlsKeyPackage,
-        DaveMlsProposalsOperationType,
-        DaveTransitionReady,
+        DaveMlsCommitWelcome, DaveMlsInvalidCommitWelcome, DaveMlsKeyPackage,
+        DaveMlsProposalsOperationType, DaveTransitionReady,
     },
 };
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU16,
     sync::{
-        atomic::{AtomicU16, Ordering},
-        Arc,
-        RwLock,
+        atomic::{AtomicI64, AtomicU16, Ordering},
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -42,6 +35,8 @@ use tokio::{
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, info, instrument, trace, warn};
 
+const MAX_MISSED_HEARTBEATS: u8 = 2;
+
 pub(crate) struct AuxNetwork {
     rx: Receiver<WsMessage>,
     ws_client: WsStream,
@@ -52,6 +47,9 @@ pub(crate) struct AuxNetwork {
 
     speaking: SpeakingState,
     last_heartbeat_nonce: Option<u64>,
+    last_heartbeat_sent: Option<Instant>,
+    missed_heartbeats: u8,
+    ping: Arc<AtomicI64>,
 
     attempt_idx: usize,
     info: ConnectionInfo,
@@ -73,6 +71,7 @@ impl AuxNetwork {
         heartbeat_interval: f64,
         attempt_idx: usize,
         info: ConnectionInfo,
+        ping: Arc<AtomicI64>,
         dave_session: Arc<RwLock<Option<davey::DaveSession>>>,
         dave_protocol_version: Arc<AtomicU16>,
         #[cfg(feature = "receive")] ssrc_signalling: Arc<SsrcTracker>,
@@ -91,6 +90,9 @@ impl AuxNetwork {
 
             speaking: SpeakingState::empty(),
             last_heartbeat_nonce: None,
+            last_heartbeat_sent: None,
+            missed_heartbeats: 0,
+            ping,
 
             attempt_idx,
             info,
@@ -138,6 +140,9 @@ impl AuxNetwork {
                     match inner_msg {
                         Ok(WsMessage::Ws(data)) => {
                             self.ws_client = *data;
+                            self.last_heartbeat_nonce = None;
+                            self.last_heartbeat_sent = None;
+                            self.missed_heartbeats = 0;
                             next_heartbeat = self.next_heartbeat();
                             self.dont_send = false;
                         },
@@ -181,6 +186,12 @@ impl AuxNetwork {
                                 }
                                 _ => false,
                             }
+                        },
+                        Ok(WsMessage::Close(ack)) => {
+                            self.dont_send = true;
+                            self.ws_client.close_normal().await;
+                            let _ = ack.send(());
+                            break;
                         },
                         Err(flume::RecvError::Disconnected) => {
                             break;
@@ -231,6 +242,17 @@ impl AuxNetwork {
     }
 
     async fn send_heartbeat(&mut self) -> Result<(), WsError> {
+        if !self.dont_send && self.last_heartbeat_nonce.is_some() {
+            self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
+            warn!(
+                "Voice gateway heartbeat ACK missed ({}/{}).",
+                self.missed_heartbeats, MAX_MISSED_HEARTBEATS
+            );
+            if self.missed_heartbeats >= MAX_MISSED_HEARTBEATS {
+                return Err(WsError::TimedOut);
+            }
+        }
+
         // Discord have suddenly, mysteriously, started rejecting
         // ints-as-strings. Keep JS happy here, I suppose...
         const JS_MAX_INT: u64 = (1u64 << 53) - 1;
@@ -238,6 +260,7 @@ impl AuxNetwork {
             Uniform::new(0, JS_MAX_INT).expect("uniform range is finite and nonempty");
         let nonce = rand::rng().sample(nonce_range);
         self.last_heartbeat_nonce = Some(nonce);
+        self.last_heartbeat_sent = Some(Instant::now());
 
         trace!("Sent heartbeat {:?}", self.speaking);
 
@@ -261,6 +284,11 @@ impl AuxNetwork {
                 if let Some(user_id) = &ev.user_id {
                     self.ssrc_signalling.user_ssrc_map.insert(*user_id, ev.ssrc);
                     self.ssrc_signalling.ssrc_user_map.insert(ev.ssrc, *user_id);
+                }
+
+                #[cfg(not(feature = "receive"))]
+                if !self.dont_send {
+                    self.deafen_self().await?;
                 }
 
                 drop(interconnect.events.send(EventMessage::FireCoreEvent(
@@ -288,6 +316,12 @@ impl AuxNetwork {
             GatewayEvent::HeartbeatAck(ev) => {
                 if let Some(nonce) = self.last_heartbeat_nonce.take() {
                     if ev.nonce == nonce {
+                        self.missed_heartbeats = 0;
+                        if let Some(sent_at) = self.last_heartbeat_sent.take() {
+                            let millis =
+                                i64::try_from(sent_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+                            self.ping.store(millis, Ordering::Release);
+                        }
                         trace!("Heartbeat ACK received.");
                     } else {
                         warn!(
@@ -300,14 +334,27 @@ impl AuxNetwork {
             GatewayEvent::DavePrepareTransition(ev) => {
                 self.dave_pending_transitions
                     .insert(ev.transition_id, ev.protocol_version);
+                if let Some(Err(e)) =
+                    self.dave_prepare_transition(ev.transition_id, ev.protocol_version)
+                {
+                    warn!(error = ?e, "failed to prepare DAVE transition");
+                }
 
-                if ev.transition_id == 0 {
-                    self.execute_dave_transition(ev.transition_id);
-                } else if ev.protocol_version == 0 {
+                if ev.protocol_version == 0 {
                     if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
                         dave_session.set_passthrough_mode(true, Some(120));
                     }
+                }
 
+                if ev.transition_id == 0 {
+                    match self.execute_dave_transition(ev.transition_id) {
+                        Ok(true) => {},
+                        Ok(false) => warn!("didn't execute DAVE transition with ID 0"),
+                        Err(e) => {
+                            warn!(error = ?e, "failed to execute DAVE transition with ID 0");
+                        },
+                    }
+                } else {
                     self.ws_client
                         .send_json(&GatewayEvent::from(DaveTransitionReady {
                             transition_id: ev.transition_id,
@@ -317,7 +364,16 @@ impl AuxNetwork {
                 }
             },
             GatewayEvent::DaveExecuteTransition(ev) => {
-                self.execute_dave_transition(ev.transition_id);
+                match self.execute_dave_transition(ev.transition_id) {
+                    Ok(true) => {},
+                    Ok(false) => warn!(
+                        "didn't execute DAVE transition for ID {} successfully",
+                        ev.transition_id
+                    ),
+                    Err(e) => {
+                        warn!(error = ?e, "failed to execute DAVE transition for ID {}", ev.transition_id);
+                    },
+                }
             },
             GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
                 self.dave_protocol_version
@@ -376,17 +432,27 @@ impl AuxNetwork {
             },
             GatewayEvent::DaveMlsAnnounceCommitTransition(ev) => {
                 match self.dave_process_commit(&ev.commit_message) {
-                    Some(Ok(())) if ev.transition_id != 0 => {
+                    Some(Ok(true)) => {
                         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
+                        if let Some(Err(e)) =
+                            self.dave_prepare_transition(ev.transition_id, protocol_version)
+                        {
+                            warn!(error = ?e, "failed to prepare DAVE transition");
+                        }
 
-                        self.dave_pending_transitions
-                            .insert(ev.transition_id, protocol_version);
-                        self.ws_client
-                            .send_json(&GatewayEvent::from(DaveTransitionReady {
-                                transition_id: ev.transition_id,
-                                protocol_version,
-                            }))
-                            .await?;
+                        if ev.transition_id != 0 {
+                            self.dave_pending_transitions
+                                .insert(ev.transition_id, protocol_version);
+                            self.ws_client
+                                .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                    transition_id: ev.transition_id,
+                                    protocol_version,
+                                }))
+                                .await?;
+                        }
+                    },
+                    Some(Ok(false)) => {
+                        debug!("dropping commit because not ready to transition");
                     },
                     Some(Err(e)) => {
                         warn!("MLS commit errored: {e:?}");
@@ -403,21 +469,28 @@ impl AuxNetwork {
                             _ => {},
                         }
                     },
-                    Some(Ok(())) | None => {},
+                    None => {},
                 }
             },
             GatewayEvent::DaveMlsWelcome(ev) => match self.dave_process_welcome(&ev.welcome) {
-                Some(Ok(())) if ev.transition_id != 0 => {
+                Some(Ok(())) => {
                     let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
+                    if let Some(Err(e)) =
+                        self.dave_prepare_transition(ev.transition_id, protocol_version)
+                    {
+                        warn!(error = ?e, "failed to prepare DAVE transition");
+                    }
 
-                    self.dave_pending_transitions
-                        .insert(ev.transition_id, protocol_version);
-                    self.ws_client
-                        .send_json(&GatewayEvent::from(DaveTransitionReady {
-                            transition_id: ev.transition_id,
-                            protocol_version,
-                        }))
-                        .await?;
+                    if ev.transition_id != 0 {
+                        self.dave_pending_transitions
+                            .insert(ev.transition_id, protocol_version);
+                        self.ws_client
+                            .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                transition_id: ev.transition_id,
+                                protocol_version,
+                            }))
+                            .await?;
+                    }
                 },
 
                 Some(Err(e)) => {
@@ -435,7 +508,7 @@ impl AuxNetwork {
                         _ => {},
                     }
                 },
-                Some(Ok(())) | None => {},
+                None => {},
             },
             other => {
                 trace!("Received other websocket data: {:?}", other);
@@ -445,10 +518,30 @@ impl AuxNetwork {
         Ok(())
     }
 
+    #[cfg(not(feature = "receive"))]
+    async fn deafen_self(&mut self) -> Result<(), WsError> {
+        #[derive(serde::Serialize)]
+        struct MediaSinkWantsBody {
+            any: u8,
+        }
+        #[derive(serde::Serialize)]
+        struct MediaSinkWantsOp {
+            op: u8,
+            d: MediaSinkWantsBody,
+        }
+
+        self.ws_client
+            .send_json(&MediaSinkWantsOp {
+                op: 15,
+                d: MediaSinkWantsBody { any: 0 },
+            })
+            .await
+    }
+
     fn dave_process_commit(
         &mut self,
         commit_message: &[u8],
-    ) -> Option<Result<(), davey::errors::ProcessCommitError>> {
+    ) -> Option<Result<bool, davey::errors::ProcessCommitError>> {
         let mut dave_session_lock = self.dave_session.write().unwrap();
         let dave_session = (*dave_session_lock).as_mut()?;
 
@@ -459,14 +552,18 @@ impl AuxNetwork {
         &mut self,
         welcome: &[u8],
     ) -> Option<Result<(), davey::errors::ProcessWelcomeError>> {
+        let recognized_user_ids: Vec<u64> =
+            self.recognized_user_ids.iter().map(|uid| uid.0).collect();
+
         let mut dave_session_lock = self.dave_session.write().unwrap();
         let dave_session = (*dave_session_lock).as_mut()?;
 
-        Some(dave_session.process_welcome(welcome))
+        Some(dave_session.process_welcome(welcome, Some(&recognized_user_ids)))
     }
 
     async fn reinit_dave_session(&mut self) -> Result<(), DaveReinitError> {
         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
+        self.dave_pending_transitions.clear();
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
             let user_id = self.info.user_id.0.into();
@@ -499,24 +596,47 @@ impl AuxNetwork {
         Ok(())
     }
 
-    fn execute_dave_transition(&mut self, transition_id: u16) {
-        let Some(new_version) = self.dave_pending_transitions.get(&transition_id).copied() else {
+    fn dave_prepare_transition(
+        &self,
+        transition_id: u16,
+        protocol_version: u16,
+    ) -> Option<Result<(), davey::errors::TransitionError>> {
+        let mut dave_session_lock = self.dave_session.write().unwrap();
+        let dave_session = (*dave_session_lock).as_mut()?;
+
+        Some(dave_session.prepare_transition(transition_id, protocol_version))
+    }
+
+    fn execute_dave_transition(
+        &mut self,
+        transition_id: u16,
+    ) -> Result<bool, davey::errors::TransitionError> {
+        let Some(new_version) = self.dave_pending_transitions.remove(&transition_id) else {
             warn!("Received DaveExecuteTransition for unknown transition ID {transition_id}");
-            return;
+            return Ok(false);
         };
         let old_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-        self.dave_protocol_version
-            .store(new_version, Ordering::Relaxed);
+        let success = if transition_id == 0 {
+            // `prepare_transition(0, ...)` already applies transition ID 0 immediately in `davey`.
+            true
+        } else if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
+            dave_session.execute_transition(transition_id)?
+        } else {
+            false
+        };
 
-        // Upgraded from transport-only encryption
-        if transition_id > 0 && old_version == 0 && new_version != 0 {
-            if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-                dave_session.set_passthrough_mode(true, Some(10));
+        if success {
+            if old_version == 0 && new_version != 0 {
+                if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
+                    dave_session.set_passthrough_mode(false, Some(10));
+                }
             }
+            self.dave_protocol_version
+                .store(new_version, Ordering::Relaxed);
         }
 
-        self.dave_pending_transitions.remove(&transition_id);
+        Ok(success)
     }
 }
 
@@ -531,22 +651,24 @@ fn ws_error_is_not_final(err: &WsError) -> bool {
     match err {
         #[cfg(feature = "tungstenite")]
         WsError::WsClosed(Some(frame)) => match frame.code {
-            CloseCode::Library(l) =>
+            CloseCode::Library(l) => {
                 if let Some(code) = VoiceCloseCode::from_u16(l) {
                     code.should_resume()
                 } else {
                     true
-                },
+                }
+            },
             _ => true,
         },
         #[cfg(feature = "tws")]
         WsError::WsClosed(Some(code)) => match (*code).into() {
-            code @ 4000..=4999_u16 =>
+            code @ 4000..=4999_u16 => {
                 if let Some(code) = VoiceCloseCode::from_u16(code) {
                     code.should_resume()
                 } else {
                     true
-                },
+                }
+            },
             _ => true,
         },
         e => {

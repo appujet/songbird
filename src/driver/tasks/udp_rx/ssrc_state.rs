@@ -1,15 +1,13 @@
 use super::*;
+use crate::driver::opus::{Decoder as OpusDecoder, ErrorCode};
 use crate::{
     driver::{
         tasks::error::{Error, Result},
-        Channels,
-        DecodeConfig,
-        DecodeMode,
+        Channels, DecodeConfig, DecodeMode,
     },
     events::context_data::{RtpData, VoiceData},
 };
 use discortp::{rtp::RtpExtensionPacket, Packet, PacketSize};
-use opus2::{Decoder as OpusDecoder, ErrorCode};
 use tracing::{error, warn};
 
 #[derive(Debug)]

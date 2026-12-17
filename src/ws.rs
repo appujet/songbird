@@ -17,22 +17,18 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, WebSocketConfig as Config},
         Message,
     },
-    MaybeTlsStream,
-    WebSocketStream,
+    MaybeTlsStream, WebSocketStream,
 };
 #[cfg(feature = "tws")]
 use tokio_websockets::{
-    CloseCode,
-    Error as TwsError,
-    Limits,
-    MaybeTlsStream,
-    Message,
-    WebSocketStream,
+    CloseCode, Error as TwsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
 use tracing::{debug, instrument};
 use url::Url;
 
 pub struct WsStream(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl WsStream {
     #[instrument]
@@ -65,7 +61,8 @@ impl WsStream {
         let ws_message = match timeout(TIMEOUT, self.0.next()).await {
             Ok(Some(Ok(v))) => Some(v),
             Ok(Some(Err(e))) => return Err(e.into()),
-            Ok(None) | Err(_) => None,
+            Ok(None) => return Err(Error::WsClosed(None)),
+            Err(_) => return Ok(None),
         };
 
         convert_ws_message(ws_message)
@@ -75,17 +72,42 @@ impl WsStream {
         convert_ws_message(self.0.try_next().await?)
     }
 
-    pub(crate) async fn send_json(&mut self, value: &Event) -> Result<()> {
-        let res = crate::json::to_string(value);
-        let res = res.map(Message::text);
-        Ok(res.map_err(Error::from).map(|m| self.0.send(m))?.await?)
+    async fn send_message(&mut self, message: Message) -> Result<()> {
+        match timeout(WS_SEND_TIMEOUT, self.0.send(message)).await {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(Error::TimedOut),
+        }
+    }
+
+    pub(crate) async fn send_json<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<()> {
+        let message = crate::json::to_string(value).map(Message::text)?;
+        self.send_message(message).await
     }
 
     pub(crate) async fn send_binary(&mut self, value: &Event) -> Result<()> {
-        let res = serialize_binary_event(value);
-        let res = res.map(Message::binary);
+        let message = serialize_binary_event(value).map(Message::binary)?;
+        self.send_message(message).await
+    }
 
-        Ok(res.map_err(Error::from).map(|m| self.0.send(m))?.await?)
+    pub(crate) async fn close_normal(&mut self) {
+        #[cfg(feature = "tungstenite")]
+        let _ = timeout(
+            WS_SEND_TIMEOUT,
+            self.0.close(Some(CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "closing".into(),
+            })),
+        )
+        .await;
+        #[cfg(feature = "tws")]
+        let _ = timeout(
+            WS_SEND_TIMEOUT,
+            self.0.close(Some(CloseCode::NORMAL), "closing"),
+        )
+        .await;
     }
 }
 
@@ -110,6 +132,8 @@ pub enum Error {
     WsClosed(Option<CloseCode>),
 
     Binary(BinaryError),
+
+    TimedOut,
 }
 
 impl From<JsonError> for Error {
@@ -142,13 +166,14 @@ impl From<BinaryError> for Error {
 pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Event>> {
     #[cfg(feature = "tungstenite")]
     match message {
-        Some(Message::Text(ref payload)) =>
+        Some(Message::Text(ref payload)) => {
             return Ok(serde_json::from_str(payload)
                 .map_err(|e| {
                     debug!("Unexpected JSON: {e}. Payload: {payload}");
                     e
                 })
-                .ok()),
+                .ok())
+        },
         Some(Message::Binary(bytes)) => {
             return Ok(deserialize_binary_event(&bytes)
                 .map_err(|e| {
@@ -157,9 +182,10 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
                 })
                 .ok());
         },
-        Some(Message::Close(Some(frame))) => {
-            return Err(Error::WsClosed(Some(frame)));
+        Some(Message::Close(frame)) => {
+            return Err(Error::WsClosed(frame));
         },
+        None => return Err(Error::WsClosed(None)),
         // Ping/Pong message behaviour is internally handled by tungstenite.
         _ => return Ok(None),
     };
@@ -189,7 +215,25 @@ pub(crate) fn convert_ws_message(message: Option<Message>) -> Result<Option<Even
         Some(message) if message.is_close() => {
             return Err(Error::WsClosed(message.as_close().map(|(c, _)| c)));
         },
+        None => return Err(Error::WsClosed(None)),
         // ping/pong; will also be internally handled by tokio-websockets.
         _ => return Ok(None),
     };
+}
+
+#[cfg(all(test, feature = "tungstenite"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eof_and_empty_close_return_ws_closed() {
+        assert!(matches!(
+            convert_ws_message(None),
+            Err(Error::WsClosed(None))
+        ));
+        assert!(matches!(
+            convert_ws_message(Some(Message::Close(None))),
+            Err(Error::WsClosed(None))
+        ));
+    }
 }

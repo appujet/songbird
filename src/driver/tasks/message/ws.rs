@@ -9,4 +9,5 @@ pub enum WsMessage {
     SetKeepalive(f64),
     Speaking(bool),
     Deliver(GatewayEvent),
+    Close(flume::Sender<()>),
 }

@@ -201,12 +201,13 @@ impl FormatReader for DcaReader {
 
         let rate = track.codec_params.sample_rate;
         let ts = match to {
-            SeekTo::Time { time, .. } =>
+            SeekTo::Time { time, .. } => {
                 if let Some(rate) = rate {
                     TimeBase::new(1, rate).calc_timestamp(time)
                 } else {
                     return symph_err::seek_error(SeekErrorKind::Unseekable);
-                },
+                }
+            },
             SeekTo::TimeStamp { ts, .. } => ts,
         };
 
@@ -281,15 +282,16 @@ impl FormatReader for DcaReader {
 
         if buf.is_empty() || buf.len() > i32::MAX as usize {
             return symph_err::decode_error(
-                "Packet was not a valid Opus packet: too large for opus2.",
+                "Packet was not a valid Opus packet: too large for Opus.",
             );
         }
 
-        let sample_ct = opus2::packet::get_nb_samples(&buf, SAMPLE_RATE).or_else(|_| {
-            symph_err::decode_error(
-                "Packet was not a valid Opus packet: couldn't read sample count.",
-            )
-        })? as u64;
+        let sample_ct =
+            crate::driver::opus::packet::get_nb_samples(&buf, SAMPLE_RATE).or_else(|_| {
+                symph_err::decode_error(
+                    "Packet was not a valid Opus packet: couldn't read sample count.",
+                )
+            })? as u64;
 
         let out = Packet::new_from_boxed_slice(0, self.curr_ts, sample_ct, buf);
 

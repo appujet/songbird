@@ -144,13 +144,14 @@ impl<'a> InternalTrack {
     pub(crate) fn do_loop(&mut self) -> bool {
         match &mut self.loops {
             LoopState::Infinite => true,
-            LoopState::Finite(n) =>
+            LoopState::Finite(n) => {
                 if let Some(new_n) = nonmax::NonMaxU32::new(n.get().wrapping_sub(1)) {
                     *n = new_n;
                     true
                 } else {
                     false
-                },
+                }
+            },
         }
     }
 
@@ -289,8 +290,9 @@ impl<'a> InternalTrack {
                             Err(e) => Err(InputReadyingError::Seeking(e)),
                         }
                     },
-                    Ok(MixerInputResultMessage::CreateErr(e)) =>
-                        Err(InputReadyingError::Creation(e)),
+                    Ok(MixerInputResultMessage::CreateErr(e)) => {
+                        Err(InputReadyingError::Creation(e))
+                    },
                     Ok(MixerInputResultMessage::ParseErr(e)) => Err(InputReadyingError::Parsing(e)),
                     Err(TryRecvError::Disconnected) => Err(InputReadyingError::Dropped),
                     Err(TryRecvError::Empty) => Err(InputReadyingError::Waiting),

@@ -1,35 +1,25 @@
 use super::{compressed_cost_per_sec, default_config, CodecCacheError, ToAudioBytes};
+use crate::driver::opus::{
+    Application, Bitrate, Channels, Encoder as OpusEncoder, ErrorCode as OpusErrorCode,
+};
 use crate::{
     constants::*,
     input::{
         codecs::{dca::*, get_codec_registry, get_probe},
-        AudioStream,
-        Input,
-        LiveInput,
+        AudioStream, Input, LiveInput,
     },
 };
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use opus2::{Application, Bitrate, Channels, Encoder as OpusEncoder, ErrorCode as OpusErrorCode};
 use std::{
     io::{
-        Cursor,
-        Error as IoError,
-        ErrorKind as IoErrorKind,
-        Read,
-        Result as IoResult,
-        Seek,
+        Cursor, Error as IoError, ErrorKind as IoErrorKind, Read, Result as IoResult, Seek,
         SeekFrom,
     },
     mem,
     sync::atomic::{AtomicUsize, Ordering},
 };
 use streamcatcher::{
-    Config as ScConfig,
-    NeedsBytes,
-    Stateful,
-    Transform,
-    TransformPosition,
-    TxCatcher,
+    Config as ScConfig, NeedsBytes, Stateful, Transform, TransformPosition, TxCatcher,
 };
 use symphonia_core::{
     audio::Channels as SChannels,
@@ -44,7 +34,7 @@ use tracing::{debug, trace};
 pub struct Config {
     /// Registry of audio codecs supported by the driver.
     ///
-    /// Defaults to [`get_codec_registry`], which adds opus2-based Opus codec support
+    /// Defaults to [`get_codec_registry`], which adds pure-Rust Opus codec support
     /// to all of Symphonia's default codecs.
     pub codec_registry: &'static CodecRegistry,
     /// Registry of the muxers and container formats supported by the driver.
@@ -293,26 +283,31 @@ fn apply_meta_to_dca(info: &mut Info, origin: &mut Origin, src_meta: Option<&Met
     if let Some(meta) = src_meta {
         for tag in meta.tags() {
             match tag.std_key {
-                Some(StandardTagKey::Album) =>
+                Some(StandardTagKey::Album) => {
                     if let Value::String(s) = &tag.value {
                         info.album = Some(s.clone());
-                    },
-                Some(StandardTagKey::Artist) =>
+                    }
+                },
+                Some(StandardTagKey::Artist) => {
                     if let Value::String(s) = &tag.value {
                         info.artist = Some(s.clone());
-                    },
-                Some(StandardTagKey::Comment) =>
+                    }
+                },
+                Some(StandardTagKey::Comment) => {
                     if let Value::String(s) = &tag.value {
                         info.comments = Some(s.clone());
-                    },
-                Some(StandardTagKey::Genre) =>
+                    }
+                },
+                Some(StandardTagKey::Genre) => {
                     if let Value::String(s) = &tag.value {
                         info.genre = Some(s.clone());
-                    },
-                Some(StandardTagKey::TrackTitle) =>
+                    }
+                },
+                Some(StandardTagKey::TrackTitle) => {
                     if let Value::String(s) = &tag.value {
                         info.title = Some(s.clone());
-                    },
+                    }
+                },
                 Some(StandardTagKey::Url | StandardTagKey::UrlSource) => {
                     if let Value::String(s) = &tag.value {
                         origin.url = Some(s.clone());
