@@ -129,7 +129,7 @@ impl BlockyTaskPool {
             _ => {
                 let seek_result = input
                     .format
-                    .seek(SeekMode::Accurate, copy_seek_to(&seek_time));
+                    .seek(SeekMode::Coarse, copy_seek_to(&seek_time));
                 input.decoder.reset();
                 drop(callback.send(MixerInputResultMessage::Seek(
                     input,

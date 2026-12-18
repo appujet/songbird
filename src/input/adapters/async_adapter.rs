@@ -46,26 +46,42 @@ impl AsyncAdapterSink {
             // if WouldBlock, block on msg acquire,
             // else non_block msg acquire.
 
+            let mut pending_msg = None;
+
             if !pause_buf_moves {
                 if !hit_end && read_region.is_empty() {
-                    if let Ok(n) = self.stream.read(&mut inner_buf).await {
-                        read_region = 0..n;
-                        if n == 0 {
-                            drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
-                            hit_end = true;
-                        }
-                        seen_bytes += n as u64;
-                    } else {
-                        match self.stream.try_resume(seen_bytes).await {
-                            Ok(s) => {
-                                self.stream = s;
+                    let read_res = tokio::select! {
+                        biased;
+                        msg = self.req_rx.recv_async() => match msg {
+                            Ok(a) => {
+                                pending_msg = Some(a);
+                                None
                             },
-                            Err(_e) => break,
+                            Err(_) => break,
+                        },
+                        res = self.stream.read(&mut inner_buf) => Some(res),
+                    };
+
+                    if let Some(res) = read_res {
+                        if let Ok(n) = res {
+                            read_region = 0..n;
+                            if n == 0 {
+                                drop(self.resp_tx.send_async(AdapterResponse::ReadZero).await);
+                                hit_end = true;
+                            }
+                            seen_bytes += n as u64;
+                        } else {
+                            match self.stream.try_resume(seen_bytes).await {
+                                Ok(s) => {
+                                    self.stream = s;
+                                },
+                                Err(_e) => break,
+                            }
                         }
                     }
                 }
 
-                while !read_region.is_empty() && !blocked {
+                while !read_region.is_empty() && !blocked && pending_msg.is_none() {
                     if let Ok(n_moved) = self
                         .bytes_in
                         .write(&inner_buf[read_region.start..read_region.end])
@@ -78,7 +94,14 @@ impl AsyncAdapterSink {
                 }
             }
 
-            let msg = if blocked || hit_end {
+            let msg = if let Some(msg) = pending_msg {
+                msg
+            } else if pause_buf_moves {
+                match self.req_rx.recv_async().await {
+                    Ok(a) => a,
+                    Err(_) => break,
+                }
+            } else if blocked || hit_end {
                 let mut fs = FuturesUnordered::new();
                 fs.push(Either::Left(self.req_rx.recv_async()));
                 fs.push(Either::Right(self.notify_rx.notified().map(|()| {
@@ -109,8 +132,15 @@ impl AsyncAdapterSink {
                 },
                 AdapterRequest::Seek(pos) => {
                     pause_buf_moves = true;
+                    read_region = 0..0;
                     drop(self.resp_tx.send_async(AdapterResponse::SeekClear).await);
-                    seek_res = Some(self.stream.seek(pos).await);
+                    let res = self.stream.seek(pos).await;
+                    if let Ok(new_pos) = res {
+                        hit_end = false;
+                        blocked = false;
+                        seen_bytes = new_pos;
+                    }
+                    seek_res = Some(res);
                 },
                 AdapterRequest::SeekCleared => {
                     if let Some(res) = seek_res.take() {
@@ -139,6 +169,7 @@ pub struct AsyncAdapterStream {
     // there is no contention.
     bytes_out: Mutex<HeapCons<u8>>,
     can_seek: bool,
+    consumer_pos: u64,
     // Note: these are Atomic just to work around the need for
     // check_messages to take &self rather than &mut.
     finalised: AtomicBool,
@@ -171,6 +202,7 @@ impl AsyncAdapterStream {
         let stream = AsyncAdapterStream {
             bytes_out,
             can_seek,
+            consumer_pos: 0,
             finalised: false.into(),
             bytes_known_present: false.into(),
             req_tx,
@@ -252,9 +284,13 @@ impl Read for AsyncAdapterStream {
                 || self.finalised.load(Ordering::Relaxed));
             self.handle_messages(Operation::Read { block })?;
 
-            let mut rb = self.bytes_out.lock();
-            match rb.read(buf) {
+            let read_result = {
+                let mut rb = self.bytes_out.lock();
+                rb.read(buf)
+            };
+            match read_result {
                 Ok(n) => {
+                    self.consumer_pos += n as u64;
                     self.notify_tx.notify_one();
                     return Ok(n);
                 },
@@ -287,11 +323,26 @@ impl Seek for AsyncAdapterStream {
 
         self.check_dropped()?;
 
-        _ = self.req_tx.send(AdapterRequest::Seek(pos));
+        let resolved_pos = match pos {
+            SeekFrom::Current(delta) => {
+                let target = i128::from(self.consumer_pos) + i128::from(delta);
+                let target = u64::try_from(target).map_err(|_| {
+                    IoError::new(IoErrorKind::InvalidInput, "seek before start of stream")
+                })?;
+                if target == self.consumer_pos {
+                    return Ok(target);
+                }
+                SeekFrom::Start(target)
+            },
+            other => other,
+        };
+
+        _ = self.req_tx.send(AdapterRequest::Seek(resolved_pos));
 
         // wait for async to tell us that it has stopped writing,
         // then clear buf and allow async to write again.
         self.finalised.store(false, Ordering::Relaxed);
+        self.bytes_known_present.store(false, Ordering::Relaxed);
         match self.handle_messages(Operation::Seek)? {
             Some(AdapterResponse::SeekClear) => {},
             None => self.check_dropped().map(|()| unreachable!())?,
@@ -301,11 +352,18 @@ impl Seek for AsyncAdapterStream {
         let mut rb = self.bytes_out.lock();
         let cap = rb.capacity();
         rb.skip(cap.into());
+        self.bytes_known_present.store(false, Ordering::Relaxed);
+        self.finalised.store(false, Ordering::Relaxed);
 
         _ = self.req_tx.send(AdapterRequest::SeekCleared);
 
         match self.handle_messages(Operation::Seek)? {
-            Some(AdapterResponse::SeekResult(a)) => a,
+            Some(AdapterResponse::SeekResult(a)) => {
+                if let Ok(new_pos) = a {
+                    self.consumer_pos = new_pos;
+                }
+                a
+            },
             None => self.check_dropped().map(|()| unreachable!()),
             _ => unreachable!(),
         }
@@ -410,6 +468,7 @@ mod tests {
         let stream = AsyncAdapterStream {
             bytes_out: Mutex::new(bytes_out),
             can_seek: false,
+            consumer_pos: 0,
             finalised: AtomicBool::new(false),
             bytes_known_present: AtomicBool::new(false),
             req_tx,

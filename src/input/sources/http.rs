@@ -3,17 +3,20 @@ use crate::input::{
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
+use parking_lot::Mutex;
 use pin_project::pin_project;
 use reqwest::{
     header::{
-        HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, RANGE, RETRY_AFTER,
+        HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
+        RETRY_AFTER,
     },
-    Client,
+    Client, StatusCode,
 };
 use std::{
+    future::Future,
     io::{Error as IoError, ErrorKind as IoErrorKind, Result as IoResult, SeekFrom},
     pin::Pin,
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
 use symphonia_core::io::MediaSource;
@@ -112,9 +115,17 @@ impl HttpRequest {
             .await
             .map_err(|e| AudioStreamError::Fail(Box::new(e)))?;
 
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
             let msg: Box<dyn std::error::Error + Send + Sync + 'static> =
-                format!("failed with http status code: {}", resp.status()).into();
+                format!("failed with http status code: {status}").into();
+            return Err(AudioStreamError::Fail(msg));
+        }
+
+        let requested_offset = offset.unwrap_or(0);
+        if requested_offset > 0 && status != StatusCode::PARTIAL_CONTENT {
+            let msg: Box<dyn std::error::Error + Send + Sync + 'static> =
+                "server ignored byte-range seek request".into();
             return Err(AudioStreamError::Fail(msg));
         }
 
@@ -136,21 +147,24 @@ impl HttpRequest {
         } else {
             let headers = resp.headers();
 
-            let len = headers
-                .get(CONTENT_LENGTH)
-                .and_then(|val| val.to_str().ok())
-                .and_then(|val| val.parse().ok());
+            let len = if status == StatusCode::PARTIAL_CONTENT {
+                headers
+                    .get(CONTENT_RANGE)
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(parse_content_range_total)
+            } else {
+                headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(|val| val.parse().ok())
+            };
 
-            let resume = headers
-                .get(ACCEPT_RANGES)
-                .and_then(|a| a.to_str().ok())
-                .and_then(|a| {
-                    if a == "bytes" {
-                        Some(self.clone())
-                    } else {
-                        None
-                    }
-                });
+            let accepts_ranges = status == StatusCode::PARTIAL_CONTENT
+                || headers
+                    .get(ACCEPT_RANGES)
+                    .and_then(|a| a.to_str().ok())
+                    .is_some_and(|a| a.eq_ignore_ascii_case("bytes"));
+            let resume = accepts_ranges.then(|| self.clone());
 
             let stream = Box::new(StreamReader::new(
                 resp.bytes_stream().map_err(IoError::other),
@@ -159,10 +173,27 @@ impl HttpRequest {
             Ok(HttpStream {
                 stream,
                 len,
+                pos: requested_offset,
                 resume,
+                seek: Mutex::new(StreamSeekState::Idle),
             })
         }
     }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.split_once('/')?;
+    total.trim().parse().ok()
+}
+
+enum StreamSeekState {
+    Idle,
+    Ready(IoResult<u64>),
+    Eof(u64),
+    Pending {
+        target: u64,
+        fut: Pin<Box<dyn Future<Output = Result<HttpStream, AudioStreamError>> + Send>>,
+    },
 }
 
 #[pin_project]
@@ -170,7 +201,9 @@ struct HttpStream {
     #[pin]
     stream: Box<dyn AsyncRead + Send + Sync + Unpin>,
     len: Option<u64>,
+    pos: u64,
     resume: Option<HttpRequest>,
+    seek: Mutex<StreamSeekState>,
 }
 
 impl AsyncRead for HttpStream {
@@ -179,24 +212,92 @@ impl AsyncRead for HttpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<IoResult<()>> {
-        AsyncRead::poll_read(self.project().stream, cx, buf)
+        let this = self.project();
+        let before = buf.filled().len();
+        let res = ready!(AsyncRead::poll_read(this.stream, cx, buf));
+        if res.is_ok() {
+            *this.pos += (buf.filled().len() - before) as u64;
+        }
+        Poll::Ready(res)
     }
 }
 
 impl AsyncSeek for HttpStream {
-    fn start_seek(self: Pin<&mut Self>, _position: SeekFrom) -> IoResult<()> {
-        Err(IoErrorKind::Unsupported.into())
+    fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> IoResult<()> {
+        let target: i128 = match position {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            SeekFrom::End(d) => {
+                let Some(total) = self.len else {
+                    return Err(IoErrorKind::Unsupported.into());
+                };
+                i128::from(total) + i128::from(d)
+            },
+        };
+        if target < 0 {
+            return Err(IoError::new(
+                IoErrorKind::InvalidInput,
+                "cannot seek before start of HTTP stream",
+            ));
+        }
+        let target = u64::try_from(target)
+            .map_err(|_| IoError::new(IoErrorKind::InvalidInput, "HTTP seek offset overflow"))?;
+
+        if target == self.pos {
+            *self.seek.lock() = StreamSeekState::Ready(Ok(target));
+            return Ok(());
+        }
+
+        if let Some(total) = self.len {
+            if target >= total {
+                *self.seek.lock() = StreamSeekState::Eof(total);
+                return Ok(());
+            }
+        }
+
+        let Some(mut req) = self.resume.clone() else {
+            return Err(IoErrorKind::Unsupported.into());
+        };
+        *self.seek.lock() = StreamSeekState::Pending {
+            target,
+            fut: Box::pin(async move { req.create_stream(Some(target)).await }),
+        };
+        Ok(())
     }
 
-    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
-        unreachable!()
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<u64>> {
+        let state = std::mem::replace(&mut *self.seek.lock(), StreamSeekState::Idle);
+        match state {
+            StreamSeekState::Idle => Poll::Ready(Ok(self.pos)),
+            StreamSeekState::Ready(res) => Poll::Ready(res),
+            StreamSeekState::Eof(total) => {
+                self.stream = Box::new(tokio::io::empty());
+                self.pos = total;
+                Poll::Ready(Ok(total))
+            },
+            StreamSeekState::Pending { target, mut fut } => match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    *self.seek.lock() = StreamSeekState::Pending { target, fut };
+                    Poll::Pending
+                },
+                Poll::Ready(Ok(next)) => {
+                    self.stream = next.stream;
+                    if next.len.is_some() {
+                        self.len = next.len;
+                    }
+                    self.pos = target;
+                    Poll::Ready(Ok(target))
+                },
+                Poll::Ready(Err(err)) => Poll::Ready(Err(IoError::other(err))),
+            },
+        }
     }
 }
 
 #[async_trait]
 impl AsyncMediaSource for HttpStream {
     fn is_seekable(&self) -> bool {
-        false
+        self.resume.is_some()
     }
 
     async fn byte_len(&self) -> Option<u64> {
@@ -228,7 +329,7 @@ impl Compose for HttpRequest {
         &mut self,
     ) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         self.create_stream(None).await.map(|input| {
-            let stream = AsyncAdapterStream::new(Box::new(input), 64 * 1024);
+            let stream = AsyncAdapterStream::new(Box::new(input), 256 * 1024);
 
             AudioStream {
                 input: Box::new(stream) as Box<dyn MediaSource>,
